@@ -25,6 +25,8 @@ extern const uint32_t nxk_shader_mesh_vsh_size;
 extern const uint8_t nxk_shader_mesh_fsh[];
 extern const uint32_t nxk_shader_mesh_fsh_size;
 extern const uint8_t nxk_shader_meshc_vsh[];
+extern const uint8_t nxk_shader_spritec_vsh[];
+extern const uint32_t nxk_shader_spritec_vsh_size;
 extern const uint32_t nxk_shader_meshc_vsh_size;
 extern const uint8_t nxk_shader_sky_vsh[];
 extern const uint32_t nxk_shader_sky_vsh_size;
@@ -71,7 +73,23 @@ struct State {
     Blend blend = Blend::Normal;
     uint8_t colorMask = 0xF;
     float cutoff = 0;
-    bool operator==(const State& o) const { return tex == o.tex && blend == o.blend && colorMask == o.colorMask && cutoff == o.cutoff; }
+    uint32_t shader = 0;  // setSpriteShader: the app shader + the serial of its data (0 = built-in)
+    bool operator==(const State& o) const { return tex == o.tex && blend == o.blend && colorMask == o.colorMask && cutoff == o.cutoff && shader == o.shader; }
+};
+
+// app fragment shaders (setSpriteShader)
+struct SpriteShader {
+    DkMemBlock mem = nullptr;
+    DkShader shader;
+};
+constexpr uint32_t kSpriteShaderData = 4096;
+struct SpriteShaderUse {
+    SpriteShaderId id = 0;
+    uint32_t serial = 0;
+    uint32_t bytes = 0;
+    uint8_t data[kSpriteShaderData];
+    TextureId textures[7] = {};
+    int textureCount = 0;
 };
 
 Config g_cfg;
@@ -82,7 +100,12 @@ DkMemBlock g_fbMem = nullptr, g_dsMem = nullptr;
 DkImage g_fb[kFrames];
 DkImage g_ds;
 DkMemBlock g_codeMem = nullptr;
-DkShader g_vsh, g_fsh;
+DkShader g_vsh, g_fsh, g_spritecVsh;
+std::vector<SpriteShader> g_spriteShaders;  // index = id - 1
+SpriteShaderUse g_spriteUse;                 // what the current state's shader draws with
+uint32_t g_spriteSerial = 0;
+uint32_t g_curShader = 0;                   // State::shader of the next draws
+DkMemBlock g_spriteUbo = nullptr;            // their block (pushed per batch)
 DkShader g_meshVsh, g_meshcVsh, g_meshFsh, g_skyVsh, g_skyFsh, g_shadowVsh, g_shadowFsh, g_postVsh, g_postFsh;
 DkMemBlock g_dynMem = nullptr;
 uint32_t g_slice = 0;
@@ -283,6 +306,27 @@ void flush() {
     uint32_t count = g_idxUsed - g_batchIndex;
     if (count == 0) return;
     const State& s = g_state;
+    if (!g_boundValid || s.shader != g_bound.shader) {
+        // app shader: its program, block and textures (the serial changes with every setSpriteShader)
+        const bool custom = s.shader && g_spriteUse.id && g_spriteUse.id <= g_spriteShaders.size();
+        const bool wasCustom = g_boundValid && g_bound.shader;
+        if (custom) {
+            DkShader const* shaders[] = {&g_spritecVsh, &g_spriteShaders[g_spriteUse.id - 1].shader};
+            dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
+            DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_spriteUbo);
+            dkCmdBufBindUniformBuffer(g_cmd, DkStage_Fragment, 1, ubo, kSpriteShaderData);
+            if (g_spriteUse.bytes) dkCmdBufPushConstants(g_cmd, ubo, kSpriteShaderData, 0, alignUp(g_spriteUse.bytes, 4), g_spriteUse.data);
+            for (int i = 0; i < g_spriteUse.textureCount; i++) {
+                TextureId id = g_spriteUse.textures[i];
+                if (!id || id > g_tex.size() || !g_tex[id - 1].used) id = g_white;
+                const Tex& t = g_tex[id - 1];
+                dkCmdBufBindTexture(g_cmd, DkStage_Fragment, (uint32_t)(i + 1), dkMakeTextureHandle(id, samplerIndex(t.filter, t.wrap)));
+            }
+        } else if (wasCustom || !g_boundValid) {
+            DkShader const* shaders[] = {&g_vsh, &g_fsh};
+            dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
+        }
+    }
     if (!g_boundValid || s.blend != g_bound.blend || s.colorMask != g_bound.colorMask) bindBlend(s.blend, s.colorMask);
     if (!g_boundValid || s.tex != g_bound.tex) {
         TextureId id = s.tex ? s.tex : g_white;
@@ -404,6 +448,7 @@ bool init(const Config& c) {
     load(&g_meshVsh, nxk_shader_mesh_vsh, nxk_shader_mesh_vsh_size);
     load(&g_meshFsh, nxk_shader_mesh_fsh, nxk_shader_mesh_fsh_size);
     load(&g_meshcVsh, nxk_shader_meshc_vsh, nxk_shader_meshc_vsh_size);
+    load(&g_spritecVsh, nxk_shader_spritec_vsh, nxk_shader_spritec_vsh_size);
     load(&g_skyVsh, nxk_shader_sky_vsh, nxk_shader_sky_vsh_size);
     load(&g_skyFsh, nxk_shader_sky_fsh, nxk_shader_sky_fsh_size);
     load(&g_shadowVsh, nxk_shader_shadow_vsh, nxk_shader_shadow_vsh_size);
@@ -422,6 +467,7 @@ bool init(const Config& c) {
 
     g_descMem = makeBlock((kMaxTextures + 1 + kSamplers) * sizeof(DkImageDescriptor), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     g_uboMem = makeBlock(2 * kUboSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    g_spriteUbo = makeBlock(kSpriteShaderData, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     g_ubo3dMem = makeBlock(kFrameUboSize + kDrawUboSize + kShadowUboSize + kPostUboSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
 
     DkQueueMaker qm;
@@ -585,6 +631,7 @@ void beginFrame() {
     g_idx = (uint16_t*)(cpu + cmdBytes + vtxBytes);
     g_vtxUsed = g_idxUsed = g_batchVertex = g_batchIndex = 0;
     g_boundValid = false;
+    g_curShader = 0;
     g_fragMode = g_fragCutoff = -1;
     g_inFrame = true;
 
@@ -629,7 +676,7 @@ void beginTarget(TextureId target, int w, int h, const float view[4]) {
     fullScissor();
     float vw = view[2] != 0 ? view[2] : 1, vh = view[3] != 0 ? view[3] : 1;
     // clip space y points up (deko3d keeps GL's NDC; OriginUpperLeft only moves window coordinates): y down = -y
-    float data[4] = {2.0f / vw, -2.0f / vh, -1.0f - 2.0f * view[0] / vw, 1.0f + 2.0f * view[1] / vh};
+    float data[8] = {2.0f / vw, -2.0f / vh, -1.0f - 2.0f * view[0] / vw, 1.0f + 2.0f * view[1] / vh, (float)w, (float)h, 0, 0};
     dkCmdBufPushConstants(g_cmd, dkMemBlockGetGpuAddr(g_uboMem), kUboSize, 0, sizeof data, data);
     g_stencil = StencilMode::Off;
     bindStencil();
@@ -674,10 +721,45 @@ void setStencil(StencilMode mode, uint8_t ref) {
 
 void setAlphaCutoff(float cutoff) { g_cutoff = cutoff > 0 ? cutoff : 0; }
 
+SpriteShaderId createSpriteShader(const void* code, uint32_t size) {
+    if (!g_dev || !code || size < 64) return 0;
+    SpriteShader sh;
+    sh.mem = makeBlock(alignUp(size, DK_MEMBLOCK_ALIGNMENT), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
+    if (!sh.mem) return 0;
+    memcpy(dkMemBlockGetCpuAddr(sh.mem), code, size);
+    DkShaderMaker m;
+    dkShaderMakerDefaults(&m, sh.mem, 0);
+    dkShaderInitialize(&sh.shader, &m);
+    if (!dkShaderIsValid(&sh.shader) || dkShaderGetStage(&sh.shader) != DkStage_Fragment) {
+        dkMemBlockDestroy(sh.mem);
+        return 0;
+    }
+    g_spriteShaders.push_back(sh);
+    return (SpriteShaderId)g_spriteShaders.size();
+}
+
+void setSpriteShader(SpriteShaderId id, const void* data, uint32_t bytes, const TextureId* textures, int textureCount) {
+    if (!g_inFrame) return;
+    if (!id && !g_curShader) return;
+    flush();
+    if (!id || id > g_spriteShaders.size()) {
+        g_curShader = 0;
+        return;
+    }
+    g_spriteUse.id = id;
+    g_spriteUse.bytes = bytes < kSpriteShaderData ? bytes : kSpriteShaderData;
+    if (data && g_spriteUse.bytes) memcpy(g_spriteUse.data, data, g_spriteUse.bytes);
+    g_spriteUse.textureCount = textureCount < 0 ? 0 : textureCount > 7 ? 7 : textureCount;
+    for (int i = 0; i < g_spriteUse.textureCount; i++) g_spriteUse.textures[i] = textures[i];
+    if (++g_spriteSerial == 0) g_spriteSerial = 1;
+    g_spriteUse.serial = g_spriteSerial;
+    g_curShader = g_spriteSerial;
+}
+
 void draw(const Vertex* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount,
           TextureId texture, Blend blend, uint8_t colorMask) {
     if (!g_inFrame || g_in3D || g_inShadow || vertexCount == 0 || indexCount == 0) return;
-    State s{texture, blend, colorMask, g_cutoff};
+    State s{texture, blend, colorMask, g_cutoff, g_curShader};
     if (!(s == g_state)) {
         flush();
         g_state = s;

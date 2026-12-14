@@ -16,7 +16,9 @@ devkitPro với nhóm `switch-dev` (libnx, devkitA64, `uam`, `elf2nro`, `nacptoo
 native/include/nxk/   header C++
   platform.h   thời gian, log (svcOutputDebugString + file), đọc / ghi file
   gfx.h        2D trên deko3d: texture RGBA8, render texture, tam giác theo lô (blend mode, scissor,
-               stencil mask), đọc framebuffer ra BMP (ảnh chụp cho test)
+               stencil mask), fragment shader của app (createSpriteShader từ byte của uam, setSpriteShader: một
+               block uniform std140 + tối đa 7 texture, đầu vào uv / màu / vị trí trên target), đọc framebuffer ra
+               BMP (ảnh chụp cho test)
   gfx3d.h      3D trong frame của gfx.h: mesh tĩnh trên GPU (vị trí, pháp tuyến, uv) và mesh động (createDynamicMesh /
                updateMesh: một bản đỉnh cho mỗi frame đang bay, cho skinning trên CPU), tam giác có màu theo đỉnh vẽ thẳng từ
                stream của frame (drawColored: sprite / chữ / mesh của package trong cảnh 3D), depth test, shading
@@ -32,7 +34,8 @@ native/include/nxk/   header C++
                (chỉ http:// / ws://), cập nhật mỗi frame bằng update()
 native/src/           phần cài đặt (biên dịch vào mọi app)
 native/shaders/       GLSL của kit, biên dịch bằng uam lúc build rồi nhúng vào app
-tools/native.ts       build: biên dịch song song (cache object theo -MMD), shader uam, link libnx + deko3d,
+tools/native.ts       build: biên dịch song song (cache object theo -MMD), shader uam (uamCompile cho shader của app),
+                      link libnx + deko3d,
                       nacptool + elf2nro (icon, romfs)
 examples/             app mẫu (examples/build.ts <tên>)
 ```

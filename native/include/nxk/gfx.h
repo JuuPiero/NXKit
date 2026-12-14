@@ -61,6 +61,17 @@ void draw(const Vertex* vertices, uint32_t vertexCount, const uint16_t* indices,
           TextureId texture, Blend blend, uint8_t colorMask = 0xF);
 void endFrame();  // submits and presents
 
+// ---- app fragment shaders for 2D batches
+using SpriteShaderId = uint32_t;  // 0 = the built-in sprite shader
+// a fragment shader compiled by uam (its bytes, copied). Inputs: location 0 = the vertex uv, 1 = the vertex color
+// (premultiplied), 2 = the position in target pixels (origin top-left), 3 = the same as 0..1 of the target.
+// Samplers at bindings 0..7 (0 = the draw's texture), its uniforms in one std140 block at binding 1. Output
+// premultiplied. 0 when the bytes aren't a shader.
+SpriteShaderId createSpriteShader(const void* code, uint32_t size);
+// the shader of the following draws (0 = built-in) with its block data (copied, at most 4096 bytes) and the textures
+// of bindings 1..; every call starts a new batch
+void setSpriteShader(SpriteShaderId shader, const void* data = nullptr, uint32_t bytes = 0, const TextureId* textures = nullptr, int textureCount = 0);
+
 // test screenshots: the screen as presented by the next endFrame, saved as a 24-bit BMP
 void requestScreenshot(const char* path);
 
