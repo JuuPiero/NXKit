@@ -90,6 +90,8 @@ export interface BuildOptions {
   objDir: string;
   /** app sources (NXKit's own sources are added unless `noKitSources`) */
   sources: string[];
+  /** sources compiled with flags of their own after the common ones (third-party libraries: -std=gnu17, -I, -D...) */
+  sourceGroups?: { sources: string[]; flags: string[] }[];
   noKitSources?: boolean;
   includeDirs?: string[];
   defines?: string[];
@@ -197,7 +199,10 @@ export async function buildNro(o: BuildOptions): Promise<BuildResult> {
     .sort()
     .map((f) => ({ file: path.join(kit.shaders, f), stage: f.endsWith('_vsh.glsl') ? 'vert' : 'frag', symbol: `nxk_shader_${f.slice(0, -5)}` }));
   const shaderSrc = await compileShaders(t, [...kitShaders, ...(o.shaders ?? [])], o.objDir);
-  const sources = [...(o.noKitSources ? [] : kit.sources), ...o.sources, shaderSrc];
+  const sources: { src: string; flags: string[] }[] = [
+    ...[...(o.noKitSources ? [] : kit.sources), ...o.sources, shaderSrc].map((src) => ({ src, flags: [] as string[] })),
+    ...(o.sourceGroups ?? []).flatMap((g) => g.sources.map((src) => ({ src, flags: g.flags }))),
+  ];
 
   const common = [
     ...ARCH_FLAGS, '-g', '-Wall', o.optimize ?? '-O2', '-ffunction-sections', '-fdata-sections', '-D__SWITCH__',
@@ -212,9 +217,9 @@ export async function buildNro(o: BuildOptions): Promise<BuildResult> {
   const objects: string[] = [];
   const failures: string[] = [];
   const jobs = o.jobs ?? Math.max(1, os.cpus().length);
-  await pool(sources, jobs, async (src) => {
+  await pool(sources, jobs, async ({ src, flags }) => {
     const isC = src.endsWith('.c');
-    const base = `${path.basename(src).replace(/\.[^.]+$/, '')}-${crypto.createHash('sha1').update(path.resolve(src) + flagsKey).digest('hex').slice(0, 12)}`;
+    const base = `${path.basename(src).replace(/\.[^.]+$/, '')}-${crypto.createHash('sha1').update(path.resolve(src) + flagsKey + flags.join(' ')).digest('hex').slice(0, 12)}`;
     const obj = path.join(o.objDir, `${base}.o`);
     const dep = path.join(o.objDir, `${base}.d`);
     objects.push(obj);
@@ -222,7 +227,7 @@ export async function buildNro(o: BuildOptions): Promise<BuildResult> {
       cached++;
       return;
     }
-    const args = [...common, ...(isC ? ['-std=gnu11'] : cxx), '-MMD', '-MF', dep, '-c', src, '-o', obj];
+    const args = [...common, ...(isC ? ['-std=gnu11'] : cxx), ...flags, '-MMD', '-MF', dep, '-c', src, '-o', obj];
     const r = await run(isC ? t.gcc : t.gxx, args);
     if (r.code !== 0) {
       failures.push(`${src}:\n${r.out}`);
