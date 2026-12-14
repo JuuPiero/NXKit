@@ -106,6 +106,11 @@ struct View3D {
 
 enum class Cull : uint8_t { Back, Front, None };
 
+// stencil of a 3D draw (shaped masks): Write = no color, the `stencilBits` set where the draw lands (after the alpha
+// cutoff); Inside / Outside = drawn only where any / none of `stencilBits` is set. The stencil is cleared with the
+// depth (clear / clearDepth); targets without a stencil buffer ignore it
+enum class Stencil3D : uint8_t { Off, Write, Inside, Outside };
+
 struct Draw3D {
     float model[16];             // local -> world
     float color[4] = {1, 1, 1, 1};  // linear rgb, alpha
@@ -120,6 +125,8 @@ struct Draw3D {
     bool depthWrite = true;
     bool depthTest = true;
     bool receiveShadows = true;
+    Stencil3D stencil = Stencil3D::Off;
+    uint8_t stencilBits = 0;
 };
 
 // ---- shadows: one depth map, rendered by a shadow pass, read by the lit shading of one light (filtered taps)

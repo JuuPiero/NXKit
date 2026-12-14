@@ -168,6 +168,9 @@ struct State3D {
     Blend blend = Blend::None;
     Cull cull = Cull::None;
     bool depthWrite = false, depthTest = false;
+    Stencil3D stencil = Stencil3D::Off;
+    uint8_t stencilBits = 0;
+    bool noColor = false;
     TextureId tex = ~0u;
     bool valid = false;
     int pipe = 0;  // bound vertex layout: 0 = Vertex3D (mesh_vsh), 1 = VertexColor3D (meshc_vsh)
@@ -978,6 +981,7 @@ void begin3D(const View3D& v) {
     if (!g_inFrame || g_in3D) return;
     flush();
     g_in3D = true;
+    g_stencil = StencilMode::Off;  // 3D draws bind their own stencil state (Draw3D::stencil); color writes follow it
     FrameUbo u;
     memset(&u, 0, sizeof u);
     mul4(v.projection, v.view, u.viewProj);
@@ -1107,20 +1111,34 @@ static void prepareDraw(const Draw3D& d, int pipe) {
         dkCmdBufBindRasterizerState(g_cmd, &rs);
         s.cull = cull;
     }
-    if (!s.valid || s.depthWrite != d.depthWrite || s.depthTest != d.depthTest) {
+    const Stencil3D st = g_targetHasStencil && (d.stencilBits || d.stencil == Stencil3D::Off) ? d.stencil : Stencil3D::Off;
+    const bool writeMask = d.stencil == Stencil3D::Write;  // no color even without a stencil buffer
+    if (!s.valid || s.depthWrite != d.depthWrite || s.depthTest != d.depthTest || s.stencil != st || (st != Stencil3D::Off && s.stencilBits != d.stencilBits)) {
         DkDepthStencilState ds;
         dkDepthStencilStateDefaults(&ds);
         ds.depthTestEnable = d.depthTest;
         ds.depthWriteEnable = d.depthWrite;
         ds.depthCompareOp = DkCompareOp_Lequal;
-        ds.stencilTestEnable = 0;
+        ds.stencilTestEnable = st != Stencil3D::Off;
+        ds.stencilFrontFailOp = ds.stencilBackFailOp = DkStencilOp_Keep;
+        ds.stencilFrontDepthFailOp = ds.stencilBackDepthFailOp = DkStencilOp_Keep;
+        ds.stencilFrontPassOp = ds.stencilBackPassOp = st == Stencil3D::Write ? DkStencilOp_Replace : DkStencilOp_Keep;
+        ds.stencilFrontCompareOp = ds.stencilBackCompareOp = st == Stencil3D::Write ? DkCompareOp_Always
+                                                             : st == Stencil3D::Inside ? DkCompareOp_NotEqual
+                                                                                       : DkCompareOp_Equal;
         dkCmdBufBindDepthStencilState(g_cmd, &ds);
+        // Write: ref = write mask = the bits; Inside / Outside: (stencil & bits) compared with 0
+        if (st == Stencil3D::Write) dkCmdBufSetStencil(g_cmd, DkFace_FrontAndBack, d.stencilBits, d.stencilBits, 0xFF);
+        else if (st != Stencil3D::Off) dkCmdBufSetStencil(g_cmd, DkFace_FrontAndBack, 0, 0, d.stencilBits);
         s.depthWrite = d.depthWrite;
         s.depthTest = d.depthTest;
+        s.stencil = st;
+        s.stencilBits = d.stencilBits;
     }
-    if (!s.valid || s.blend != d.blend) {
-        bindBlend(d.blend, 0xF);
+    if (!s.valid || s.blend != d.blend || s.noColor != writeMask) {
+        bindBlend(d.blend, writeMask ? 0 : 0xF);
         s.blend = d.blend;
+        s.noColor = writeMask;
     }
     if (!s.valid || s.tex != d.texture) {
         bindTex3D(0, d.texture);
