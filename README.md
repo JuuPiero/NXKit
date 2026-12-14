@@ -32,11 +32,14 @@ native/include/nxk/   header C++
   audio.h      xuất âm thanh: audout 48 kHz stereo s16, luồng riêng gọi hàm trộn của app cho từng buffer
   net.h        mạng (socket BSD của libnx): TCP / UDP không chặn, WebSocket (client + server), HTTP/1.1 client
                (chỉ http:// / ws://), cập nhật mỗi frame bằng update()
+  inflate.h    giải nén DEFLATE / zlib (không cần zlib của portlibs) và readPackedFile: đọc file "NXZ0" do
+               tools/pack.ts nén lúc build (file không nén vẫn đọc được như thường)
 native/src/           phần cài đặt (biên dịch vào mọi app)
 native/shaders/       GLSL của kit, biên dịch bằng uam lúc build rồi nhúng vào app
 tools/native.ts       build: biên dịch song song (cache object theo -MMD), shader uam (uamCompile cho shader của app),
                       link libnx + deko3d,
                       nacptool + elf2nro (icon, romfs)
+tools/pack.ts         packFile: nén một file của romfs (DEFLATE, chỉ giữ khi nhỏ hơn ít nhất 3 %)
 examples/             app mẫu (examples/build.ts <tên>)
 ```
 
