@@ -160,7 +160,32 @@ async function pool<T>(items: T[], jobs: number, fn: (x: T) => Promise<void>): P
   await Promise.all(workers);
 }
 
-/** Compiles one GLSL file with uam, cached in cacheDir by content: the .dksh bytes, or uam's output on failure. */
+/**
+ * uam bakes Mesa's default uniform block (state variables) into each program's constbuf 1 and nothing fills it at run
+ * time: a fragment shader using dFdy / interpolateAtOffset gets the window y-transform vec4 there as zeros, and Mesa
+ * multiplies the y derivative / offset by its x (dFdy returned 0). When that block is exactly one vec4 of zeros
+ * (programs whose GLSL declares no default-block uniforms), its x becomes -1: derivatives and offsets along y follow
+ * GL's convention (y up), like the WebGL programs the shaders come from. DKSH layout: header (magic, header size,
+ * control size, code size, programs offset, count), program headers (type, entry, gprs, constbuf1 offset in the code
+ * section, constbuf1 size, ...); the code section follows the control section.
+ */
+export function patchWposTransform(dksh: Buffer): Buffer {
+  if (dksh.length < 24 || dksh.toString('latin1', 0, 4) !== 'DKSH') return dksh;
+  const controlSize = dksh.readUInt32LE(8), programs = dksh.readUInt32LE(16), count = dksh.readUInt32LE(20);
+  for (let i = 0; i < count; i++) {
+    const p = programs + i * 64;
+    if (p + 20 > controlSize) break;
+    const off = dksh.readUInt32LE(p + 12), size = dksh.readUInt32LE(p + 16);
+    const at = controlSize + off;
+    if (size !== 16 || at + 16 > dksh.length) continue;
+    let zero = true;
+    for (let k = 0; k < 16; k++) if (dksh[at + k]) zero = false;
+    if (zero) dksh.writeFloatLE(-1, at);
+  }
+  return dksh;
+}
+
+/** Compiles one GLSL file with uam, cached in cacheDir by content: the .dksh bytes (patchWposTransform), or uam's output on failure. */
 export async function uamCompile(t: Toolchain, file: string, stage: ShaderSource['stage'], cacheDir: string, name = 'shader'): Promise<{ bytes?: Buffer; error?: string }> {
   fs.mkdirSync(cacheDir, { recursive: true });
   const glsl = fs.readFileSync(file);
@@ -170,7 +195,7 @@ export async function uamCompile(t: Toolchain, file: string, stage: ShaderSource
     const r = await run(t.uam, ['-s', stage, '-o', out, file]);
     if (r.code !== 0 || !fs.existsSync(out)) return { error: r.out.trim() || `uam exited with ${r.code}` };
   }
-  return { bytes: fs.readFileSync(out) };
+  return { bytes: patchWposTransform(fs.readFileSync(out)) };
 }
 
 /** Compiles shaders with uam (cached by content) and writes one C source embedding them. */

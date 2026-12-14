@@ -1,5 +1,6 @@
 #version 460
-// NXKit 3D meshes: world position, normal and uv for mesh_fsh (gfx3d.h).
+// NXKit 3D meshes: world position, normal and uv for mesh_fsh (gfx3d.h). App programs (createMeshShader) are composed
+// from this file: everything above `void main` + their own code and main.
 
 layout (location = 0) in vec3 inPos;
 layout (location = 1) in vec3 inNormal;
@@ -32,6 +33,11 @@ layout (std140, binding = 0) uniform Frame {
     vec4 skyTop, skyHorizon, skyGround;
     vec4 counts;        // x = lights
     Light lights[16];
+    mat4 shadowMatrix;
+    vec4 shadowParams;
+    vec4 shadowParams2;
+    mat4 frameView;       // world -> view
+    mat4 frameProjection; // view -> clip
 };
 layout (std140, binding = 1) uniform Draw {
     mat4 model;

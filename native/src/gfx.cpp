@@ -151,11 +151,19 @@ struct Mesh {
 };
 std::vector<Mesh> g_meshes;  // index = id - 1
 size_t g_meshBytes = 0;
-constexpr uint32_t kFrameUboSize = 2048;  // mesh_fsh.glsl Frame (1504 bytes)
+constexpr uint32_t kFrameUboSize = 2048;  // mesh_fsh.glsl Frame (1632 bytes)
 constexpr uint32_t kDrawUboSize = 256;    // Draw (176 bytes)
 constexpr uint32_t kShadowUboSize = 256;  // shadow_vsh.glsl Shadow (128 bytes)
 constexpr uint32_t kPostUboSize = 256;    // post_fsh.glsl Post (112 bytes)
 DkMemBlock g_ubo3dMem = nullptr;          // Frame, Draw, Shadow, Post
+// app mesh programs (createMeshShader): their block (binding 2 of both stages, pushed per draw)
+struct MeshShader {
+    DkMemBlock mem = nullptr;
+    DkShader vsh, fsh;
+};
+std::vector<MeshShader> g_meshShaders;  // index = id - 1
+constexpr uint32_t kMeshShaderData = 4096;
+DkMemBlock g_meshShaderUbo = nullptr;
 bool g_in3D = false, g_inShadow = false;
 Cull g_shadowCull = Cull::None;
 // bloom chain (postProcess): RGBA16F levels at 1/2, 1/4... of the target, down and up
@@ -174,6 +182,7 @@ struct State3D {
     TextureId tex = ~0u;
     bool valid = false;
     int pipe = 0;  // bound vertex layout: 0 = Vertex3D (mesh_vsh), 1 = VertexColor3D (meshc_vsh)
+    MeshShaderId program = 0;  // pipe 0: the app program bound (0 = mesh_vsh / mesh_fsh)
 } g_s3;
 std::string g_shotPath;
 DkMemBlock g_shotMem = nullptr;
@@ -472,6 +481,7 @@ bool init(const Config& c) {
     g_uboMem = makeBlock(2 * kUboSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     g_spriteUbo = makeBlock(kSpriteShaderData, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     g_ubo3dMem = makeBlock(kFrameUboSize + kDrawUboSize + kShadowUboSize + kPostUboSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    g_meshShaderUbo = makeBlock(kMeshShaderData, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
 
     DkQueueMaker qm;
     dkQueueMakerDefaults(&qm, g_dev);
@@ -516,6 +526,9 @@ void shutdown() {
         if (g_meshes[i].mem) dkMemBlockDestroy(g_meshes[i].mem);
     g_meshes.clear();
     dkMemBlockDestroy(g_ubo3dMem);
+    dkMemBlockDestroy(g_meshShaderUbo);
+    for (MeshShader& s : g_meshShaders) dkMemBlockDestroy(s.mem);
+    g_meshShaders.clear();
     dkMemBlockDestroy(g_uboMem);
     dkMemBlockDestroy(g_descMem);
     dkMemBlockDestroy(g_dynMem);
@@ -727,7 +740,7 @@ void setAlphaCutoff(float cutoff) { g_cutoff = cutoff > 0 ? cutoff : 0; }
 SpriteShaderId createSpriteShader(const void* code, uint32_t size) {
     if (!g_dev || !code || size < 64) return 0;
     SpriteShader sh;
-    sh.mem = makeBlock(alignUp(size, DK_MEMBLOCK_ALIGNMENT), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
+    sh.mem = makeBlock(alignUp(size + DK_SHADER_CODE_UNUSABLE_SIZE, DK_MEMBLOCK_ALIGNMENT), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
     if (!sh.mem) return 0;
     memcpy(dkMemBlockGetCpuAddr(sh.mem), code, size);
     DkShaderMaker m;
@@ -857,7 +870,8 @@ struct FrameUbo {
     float outParams[4], colorFilter[4], vignetteColor[4], viewportInfo[4];
     float skyTop[4], skyHorizon[4], skyGround[4], counts[4];
     float lights[kMaxLights3D][16];
-    float shadowMatrix[16], shadowParams[4], shadowParams2[4];  // mesh_fsh only (the other blocks stop before)
+    float shadowMatrix[16], shadowParams[4], shadowParams2[4];
+    float view[16], projection[16];
 };
 static_assert(sizeof(FrameUbo) <= kFrameUboSize, "Frame UBO");
 struct DrawUbo {
@@ -880,8 +894,9 @@ void bindTex3D(uint32_t slot, TextureId id) {
     dkCmdBufBindTexture(g_cmd, DkStage_Fragment, slot, dkMakeTextureHandle(id, samplerIndex(t.filter, t.wrap)));
 }
 
-void bindMeshShaders(int pipe) {
-    DkShader const* shaders[] = {pipe ? &g_meshcVsh : &g_meshVsh, &g_meshFsh};
+void bindMeshShaders(int pipe, MeshShaderId program = 0) {
+    const MeshShader* app = !pipe && program && program <= g_meshShaders.size() ? &g_meshShaders[program - 1] : nullptr;
+    DkShader const* shaders[] = {app ? &app->vsh : pipe ? &g_meshcVsh : &g_meshVsh, app ? &app->fsh : &g_meshFsh};
     dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
     DkVtxAttribState attribs[3] = {};
     if (pipe) {
@@ -985,6 +1000,8 @@ void begin3D(const View3D& v) {
     FrameUbo u;
     memset(&u, 0, sizeof u);
     mul4(v.projection, v.view, u.viewProj);
+    memcpy(u.view, v.view, sizeof u.view);
+    memcpy(u.projection, v.projection, sizeof u.projection);
     if (!invert4(u.viewProj, u.invViewProj)) memset(u.invViewProj, 0, sizeof u.invViewProj);
     set3(u.cameraPos, v.cameraPosition, v.orthographic ? 1.0f : 0.0f);
     float fwd[3] = {-v.view[2], -v.view[6], -v.view[10]};  // -(third row of the view rotation)
@@ -1042,6 +1059,9 @@ void begin3D(const View3D& v) {
     dkCmdBufBindUniformBuffer(g_cmd, DkStage_Fragment, 0, ubo, kFrameUboSize);
     dkCmdBufBindUniformBuffer(g_cmd, DkStage_Vertex, 1, ubo + kFrameUboSize, kDrawUboSize);
     dkCmdBufBindUniformBuffer(g_cmd, DkStage_Fragment, 1, ubo + kFrameUboSize, kDrawUboSize);
+    const DkGpuAddr appUbo = dkMemBlockGetGpuAddr(g_meshShaderUbo);
+    dkCmdBufBindUniformBuffer(g_cmd, DkStage_Vertex, 2, appUbo, kMeshShaderData);
+    dkCmdBufBindUniformBuffer(g_cmd, DkStage_Fragment, 2, appUbo, kMeshShaderData);
     bindTex3D(1, env ? v.environment : 0);
     bindTex3D(2, o.curve);
     // slot 3: the shadow map through the compare sampler (unread without a shadow: any depth-less handle will do)
@@ -1144,12 +1164,50 @@ static void prepareDraw(const Draw3D& d, int pipe) {
         bindTex3D(0, d.texture);
         s.tex = d.texture;
     }
-    if (s.pipe != pipe) {
-        bindMeshShaders(pipe);
+    const MeshShaderId program = !pipe && d.shader && d.shader <= g_meshShaders.size() ? d.shader : 0;
+    if (s.pipe != pipe || s.program != program) {
+        bindMeshShaders(pipe, program);
         s.pipe = pipe;
+        s.program = program;
     }
     s.valid = true;
     dkCmdBufPushConstants(g_cmd, dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize, kDrawUboSize, 0, sizeof u, &u);
+    if (program) {
+        // the app program's block and textures (slots 4.., both stages)
+        const uint32_t bytes = d.shaderData ? (d.shaderBytes < kMeshShaderData ? d.shaderBytes : kMeshShaderData) : 0;
+        if (bytes) dkCmdBufPushConstants(g_cmd, dkMemBlockGetGpuAddr(g_meshShaderUbo), kMeshShaderData, 0, alignUp(bytes, 4), d.shaderData);
+        const int nt = d.shaderTextures ? (d.shaderTextureCount < 0 ? 0 : d.shaderTextureCount > kMeshShaderTextures ? kMeshShaderTextures : d.shaderTextureCount) : 0;
+        for (int i = 0; i < nt; i++) {
+            TextureId id = d.shaderTextures[i];
+            if (!id || id > g_tex.size() || !g_tex[id - 1].used) id = g_white;
+            const Tex& t = g_tex[id - 1];
+            const DkResHandle h = dkMakeTextureHandle(id, samplerIndex(t.filter, t.wrap));
+            dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 4 + i, h);
+            dkCmdBufBindTexture(g_cmd, DkStage_Vertex, 4 + i, h);
+        }
+    }
+}
+
+MeshShaderId createMeshShader(const void* vsh, uint32_t vshSize, const void* fsh, uint32_t fshSize) {
+    if (!g_dev || !vsh || !fsh || vshSize < 64 || fshSize < 64) return 0;
+    MeshShader sh;
+    const uint32_t fshAt = alignUp(vshSize, DK_SHADER_CODE_ALIGNMENT);
+    sh.mem = makeBlock(alignUp(fshAt + fshSize + DK_SHADER_CODE_UNUSABLE_SIZE, DK_MEMBLOCK_ALIGNMENT), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
+    if (!sh.mem) return 0;
+    uint8_t* cpu = (uint8_t*)dkMemBlockGetCpuAddr(sh.mem);
+    memcpy(cpu, vsh, vshSize);
+    memcpy(cpu + fshAt, fsh, fshSize);
+    DkShaderMaker m;
+    dkShaderMakerDefaults(&m, sh.mem, 0);
+    dkShaderInitialize(&sh.vsh, &m);
+    dkShaderMakerDefaults(&m, sh.mem, fshAt);
+    dkShaderInitialize(&sh.fsh, &m);
+    if (!dkShaderIsValid(&sh.vsh) || dkShaderGetStage(&sh.vsh) != DkStage_Vertex || !dkShaderIsValid(&sh.fsh) || dkShaderGetStage(&sh.fsh) != DkStage_Fragment) {
+        dkMemBlockDestroy(sh.mem);
+        return 0;
+    }
+    g_meshShaders.push_back(sh);
+    return (MeshShaderId)g_meshShaders.size();
 }
 
 void drawMesh(MeshId id, const Draw3D& d) {

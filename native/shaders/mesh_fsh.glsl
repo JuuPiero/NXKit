@@ -1,6 +1,8 @@
 #version 460
 // NXKit 3D meshes: metallic / roughness shading (Lambert + GGX), hemisphere ambient, environment reflections,
 // linear fog, then the output transform (curve or sRGB, color filter, saturation, vignette). Premultiplied output.
+// App programs (createMeshShader) are composed from this file: everything above `void main` (shade, finish...) + their
+// own code and main.
 
 layout (location = 0) in vec3 vWorld;
 layout (location = 1) in vec3 vNormal;
@@ -9,7 +11,7 @@ layout (location = 3) in vec4 vColor;
 
 layout (location = 0) out vec4 outColor;
 
-layout (binding = 0) uniform sampler2D mainTex;
+layout (binding = 0) uniform sampler2D baseMap;
 layout (binding = 1) uniform sampler2D envTex;
 layout (binding = 2) uniform sampler2D curveTex;
 layout (binding = 3) uniform sampler2DShadow shadowTex;
@@ -39,6 +41,8 @@ layout (std140, binding = 0) uniform Frame {
     mat4 shadowMatrix;  // world -> the shadow map's clip space
     vec4 shadowParams;  // light index (-1 = none), strength, 1 / map size, normal bias
     vec4 shadowParams2; // depth bias, soft
+    mat4 frameView;       // world -> view
+    mat4 frameProjection; // view -> clip
 };
 layout (std140, binding = 1) uniform Draw {
     mat4 model;
@@ -130,10 +134,69 @@ float shadowFactor(vec3 N) {
     return mix(1.0, s, shadowParams.y);
 }
 
+// lit color (linear) of a surface: base color, world normal facing the viewer, metallic, roughness (Lambert + GGX for
+// every light, the shadow of one, hemisphere ambient, environment reflection). Custom mesh programs (gfx3d.h
+// createMeshShader: everything above `void main` of this file + the app's code) call it too
+vec3 shade(vec3 baseRgb, vec3 N, float metallic, float roughness) {
+    vec3 V = cameraPos.w > 0.5 ? -cameraDir.xyz : normalize(cameraPos.xyz - vWorld);
+    float rough = clamp(roughness, 0.04, 1.0);
+    float a = rough * rough;
+    vec3 diffuse = baseRgb * (1.0 - metallic);
+    vec3 f0 = mix(vec3(0.04), baseRgb, metallic);
+    float NdV = max(dot(N, V), 1e-4);
+    vec3 direct = vec3(0.0);
+    int n = int(counts.x);
+    int shadowLight = extra.x > 0.5 ? int(shadowParams.x) : -1;
+    for (int i = 0; i < n; i++) {
+        Light li = lights[i];
+        vec3 L;
+        float atten = 1.0;
+        if (li.position.w < 0.5) {
+            L = -li.direction.xyz;
+        } else {
+            vec3 lv = li.position.xyz - vWorld;
+            float d = max(length(lv), 1e-4);
+            L = lv / d;
+            atten = 1.0 / max(pow(d, li.params.y), 0.01);
+            if (li.color.w > 0.0) {
+                float r = d / li.color.w;
+                float w = clamp(1.0 - r * r * r * r, 0.0, 1.0);
+                atten *= w * w;
+            }
+            if (li.position.w > 1.5) atten *= smoothstep(li.direction.w, li.params.x, dot(-L, li.direction.xyz));
+        }
+        float NdL = dot(N, L);
+        if (NdL <= 0.0 || atten <= 0.0) continue;
+        if (i == shadowLight) {
+            atten *= shadowFactor(N);
+            if (atten <= 0.0) continue;
+        }
+        vec3 radiance = li.color.rgb * (atten * NdL);
+        vec3 H = normalize(L + V);
+        float NdH = max(dot(N, H), 0.0), VdH = max(dot(V, H), 0.0);
+        vec3 F = fresnel(f0, VdH);
+        // URP on half-precision platforms (Switch, mobile) clamps its specular term to 100 (light units without pi)
+        direct += radiance * (diffuse / PI + F * min(ggx(NdH, a) * visibility(NdL, NdV, a), 100.0 / PI));
+    }
+    vec3 R = reflect(-V, N);
+    vec3 ambient = hemisphere(N) * diffuse / PI;
+    vec3 spec = environment(R, rough) * envBRDF(f0, rough, NdV);
+    return direct + ambient + spec;
+}
+
+// fog + the output transform: the premultiplied target color
+vec4 finish(vec3 c, float alpha) {
+    if (fogColor.w > 0.5) {
+        float depth = dot(vWorld - cameraPos.xyz, cameraDir.xyz);
+        c = mix(c, fogColor.rgb, smoothstep(fogParams.x, fogParams.y, depth));
+    }
+    return vec4(outputTransform(c) * alpha, alpha);
+}
+
 void main() {
     vec4 base = color * vColor;
     if (surface.w > 0.5) {
-        vec4 t = texture(mainTex, vUv);
+        vec4 t = texture(baseMap, vUv);
         base *= vec4(toLinear(t.rgb), t.a);
     }
     if (surface.z > 0.0 && base.a < surface.z) discard;
@@ -143,56 +206,8 @@ void main() {
     } else {
         vec3 N = normalize(vNormal);
         if (!gl_FrontFacing) N = -N;
-        vec3 V = cameraPos.w > 0.5 ? -cameraDir.xyz : normalize(cameraPos.xyz - vWorld);
-        float metallic = surface.x;
-        float rough = clamp(surface.y, 0.04, 1.0);
-        float a = rough * rough;
-        vec3 diffuse = base.rgb * (1.0 - metallic);
-        vec3 f0 = mix(vec3(0.04), base.rgb, metallic);
-        float NdV = max(dot(N, V), 1e-4);
-        vec3 direct = vec3(0.0);
-        int n = int(counts.x);
-        int shadowLight = extra.x > 0.5 ? int(shadowParams.x) : -1;
-        for (int i = 0; i < n; i++) {
-            Light li = lights[i];
-            vec3 L;
-            float atten = 1.0;
-            if (li.position.w < 0.5) {
-                L = -li.direction.xyz;
-            } else {
-                vec3 lv = li.position.xyz - vWorld;
-                float d = max(length(lv), 1e-4);
-                L = lv / d;
-                atten = 1.0 / max(pow(d, li.params.y), 0.01);
-                if (li.color.w > 0.0) {
-                    float r = d / li.color.w;
-                    float w = clamp(1.0 - r * r * r * r, 0.0, 1.0);
-                    atten *= w * w;
-                }
-                if (li.position.w > 1.5) atten *= smoothstep(li.direction.w, li.params.x, dot(-L, li.direction.xyz));
-            }
-            float NdL = dot(N, L);
-            if (NdL <= 0.0 || atten <= 0.0) continue;
-            if (i == shadowLight) {
-                atten *= shadowFactor(N);
-                if (atten <= 0.0) continue;
-            }
-            vec3 radiance = li.color.rgb * (atten * NdL);
-            vec3 H = normalize(L + V);
-            float NdH = max(dot(N, H), 0.0), VdH = max(dot(V, H), 0.0);
-            vec3 F = fresnel(f0, VdH);
-            // URP on half-precision platforms (Switch, mobile) clamps its specular term to 100 (light units without pi)
-            direct += radiance * (diffuse / PI + F * min(ggx(NdH, a) * visibility(NdL, NdV, a), 100.0 / PI));
-        }
-        vec3 R = reflect(-V, N);
-        vec3 ambient = hemisphere(N) * diffuse / PI;
-        vec3 spec = environment(R, rough) * envBRDF(f0, rough, NdV);
-        c = direct + ambient + spec;
+        c = shade(base.rgb, N, surface.x, surface.y);
     }
     c += emission.rgb;
-    if (fogColor.w > 0.5) {
-        float depth = dot(vWorld - cameraPos.xyz, cameraDir.xyz);
-        c = mix(c, fogColor.rgb, smoothstep(fogParams.x, fogParams.y, depth));
-    }
-    outColor = vec4(outputTransform(c) * base.a, base.a);
+    outColor = finish(c, base.a);
 }

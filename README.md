@@ -28,7 +28,10 @@ native/include/nxk/   header C++
                color filter, saturation, vignette); begin3D / drawMesh / end3D rồi vẽ 2D tiếp; shadow map (depth
                float, pass riêng beginShadowPass / drawShadowCaster, PCF 3 x 3 cho một đèn); HDR + bloom
                (render texture RGBA16F, postProcess: threshold mềm, downsample / upsample nửa độ phân giải, ghép
-               rồi output transform, FXAA tuỳ chọn)
+               rồi output transform, FXAA tuỳ chọn); chương trình mesh của app (createMeshShader: vertex + fragment
+               của uam, ghép từ phần trên `void main` của mesh_vsh.glsl / mesh_fsh.glsl — có `shade` = ánh sáng của
+               kit và `finish` = fog + output transform; block riêng binding 2, tối đa 8 texture từ binding 4,
+               Draw3D::shader / shaderData / shaderTextures)
   input.h      nút / cần analog / cảm ứng, input kịch bản (addReplay)
   audio.h      xuất âm thanh: audout 48 kHz stereo s16, luồng riêng gọi hàm trộn của app cho từng buffer
   net.h        mạng (socket BSD của libnx): TCP / UDP không chặn, WebSocket (client + server), HTTP/1.1 client
@@ -37,7 +40,9 @@ native/include/nxk/   header C++
                tools/pack.ts nén lúc build (file không nén vẫn đọc được như thường)
 native/src/           phần cài đặt (biên dịch vào mọi app)
 native/shaders/       GLSL của kit, biên dịch bằng uam lúc build rồi nhúng vào app
-tools/native.ts       build: biên dịch song song (cache object theo -MMD), shader uam (uamCompile cho shader của app),
+tools/native.ts       build: biên dịch song song (cache object theo -MMD), shader uam (uamCompile cho shader của app;
+                      patchWposTransform điền hằng lật trục y mà uam để 0 trong .dksh → dFdy / interpolateAtOffset
+                      theo quy ước GL, y hướng lên),
                       link libnx + deko3d,
                       nacptool + elf2nro (icon, romfs)
 tools/pack.ts         packFile: nén một file của romfs (DEFLATE, chỉ giữ khi nhỏ hơn ít nhất 3 %)

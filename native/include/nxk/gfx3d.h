@@ -106,6 +106,17 @@ struct View3D {
 
 enum class Cull : uint8_t { Back, Front, None };
 
+// ---- app programs for meshes (drawMesh): a vertex + fragment shader pair compiled by uam (gfx.h tools: uamCompile),
+// composed from the kit's native/shaders/mesh_vsh.glsl / mesh_fsh.glsl (everything above `void main`: the Frame /
+// Draw blocks, the inputs / outputs, and in the fragment stage the lighting `shade(base, N, metallic, roughness)`
+// and `finish(color, alpha)` = fog + output transform, premultiplied) + the app's code and mains. Their own block is
+// binding 2 of both stages (Draw3D::shaderData, at most 4096 bytes), their textures bindings 4.. of both stages
+// (Draw3D::shaderTextures, at most kMeshShaderTextures). Extra varyings start at location 4.
+using MeshShaderId = uint32_t;  // 0 = the built-in mesh program
+constexpr int kMeshShaderTextures = 8;
+// the shaders' bytes are copied; 0 when they aren't a vertex and a fragment shader
+MeshShaderId createMeshShader(const void* vsh, uint32_t vshSize, const void* fsh, uint32_t fshSize);
+
 // stencil of a 3D draw (shaped masks): Write = no color, the `stencilBits` set where the draw lands (after the alpha
 // cutoff); Inside / Outside = drawn only where any / none of `stencilBits` is set. The stencil is cleared with the
 // depth (clear / clearDepth); targets without a stencil buffer ignore it
@@ -127,6 +138,12 @@ struct Draw3D {
     bool receiveShadows = true;
     Stencil3D stencil = Stencil3D::Off;
     uint8_t stencilBits = 0;
+    // drawMesh with an app program (createMeshShader; drawColored ignores it): its block data (copied) and textures
+    MeshShaderId shader = 0;
+    const void* shaderData = nullptr;
+    uint32_t shaderBytes = 0;
+    const TextureId* shaderTextures = nullptr;
+    int shaderTextureCount = 0;
 };
 
 // ---- shadows: one depth map, rendered by a shadow pass, read by the lit shading of one light (filtered taps)
