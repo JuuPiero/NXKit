@@ -154,6 +154,8 @@ TextureId createShadowMap(int size);
 // draws depth only into `map`; the caller begins its next target afterwards (gfx::beginTarget)
 void beginShadowPass(TextureId map, const float viewProjection[16], float slopeBias = 2.0f, float constantBias = 2.0f);
 void drawShadowCaster(MeshId mesh, const float model[16], Cull cull = Cull::Back);
+// every instance of an uploadInstances id (instancing below)
+void drawShadowCasterInstanced(MeshId mesh, uint32_t instances, Cull cull = Cull::Back);
 void endShadowPass();
 
 // ---- HDR + bloom: render a camera into an RGBA16F render texture with View3D::hdr, then postProcess() it into
@@ -176,8 +178,20 @@ void postProcess(TextureId hdr, const OutputTransform& output, const Bloom3D& bl
 void perspective(float fovY, float aspect, float zNear, float zFar, float out[16]);
 void orthographic(float halfWidth, float halfHeight, float zNear, float zFar, float out[16]);
 
+// ---- instancing: one mesh drawn many times in one call (ECS renderers, Graphics.drawMeshInstanced-like APIs)
+
+// this frame's instance data (copied into a per-frame ring, between gfx::beginFrame and the frame's end): per
+// instance 16 floats of local -> world matrix (column-major) and 4 floats of linear color multiplying
+// Draw3D::color (`colors` null = white). The id is usable by every instanced draw of the frame (the shadow pass
+// and the cameras share one upload); 0 = nothing uploaded (count 0, or the ring is full: Config::instanceBytes)
+using InstancesId = uint32_t;
+InstancesId uploadInstances(const float* matrices, const float* colors, uint32_t count);
+
 void begin3D(const View3D& view);
 void drawMesh(MeshId mesh, const Draw3D& draw);
+// every instance of `instances` with `draw`'s material (Draw3D::model and app programs are not used: draw app programs
+// per instance with drawMesh); mirrored instances keep `draw.cull` (give them Cull::None)
+void drawMeshInstanced(MeshId mesh, const Draw3D& draw, InstancesId instances);
 // triangles copied into this frame's stream (between begin3D and end3D; dropped when the stream is full). Shaded like
 // drawMesh; lit draws have no normals: use unlit
 void drawColored(const VertexColor3D* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount, const Draw3D& draw);

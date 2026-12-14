@@ -31,7 +31,8 @@ native/include/nxk/   header C++
                rồi output transform, FXAA tuỳ chọn); chương trình mesh của app (createMeshShader: vertex + fragment
                của uam, ghép từ phần trên `void main` của mesh_vsh.glsl / mesh_fsh.glsl — có `shade` = ánh sáng của
                kit và `finish` = fog + output transform; block riêng binding 2, tối đa 8 texture từ binding 4,
-               Draw3D::shader / shaderData / shaderTextures)
+               Draw3D::shader / shaderData / shaderTextures); instancing (uploadInstances: ma trận + màu mỗi instance
+               vào ring của frame, một id dùng chung cho drawMeshInstanced và drawShadowCasterInstanced)
   input.h      nút / cần analog / cảm ứng, input kịch bản (addReplay)
   audio.h      xuất âm thanh: audout 48 kHz stereo s16, luồng riêng gọi hàm trộn của app cho từng buffer
   net.h        mạng (socket BSD của libnx): TCP / UDP không chặn, WebSocket (client + server), HTTP/1.1 client

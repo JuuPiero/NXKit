@@ -36,6 +36,10 @@ extern const uint8_t nxk_shader_shadow_vsh[];
 extern const uint32_t nxk_shader_shadow_vsh_size;
 extern const uint8_t nxk_shader_shadow_fsh[];
 extern const uint32_t nxk_shader_shadow_fsh_size;
+extern const uint8_t nxk_shader_meshi_vsh[];
+extern const uint32_t nxk_shader_meshi_vsh_size;
+extern const uint8_t nxk_shader_shadowi_vsh[];
+extern const uint32_t nxk_shader_shadowi_vsh_size;
 extern const uint8_t nxk_shader_post_vsh[];
 extern const uint32_t nxk_shader_post_vsh_size;
 extern const uint8_t nxk_shader_post_fsh[];
@@ -106,6 +110,7 @@ SpriteShaderUse g_spriteUse;                 // what the current state's shader 
 uint32_t g_spriteSerial = 0;
 uint32_t g_curShader = 0;                   // State::shader of the next draws
 DkMemBlock g_spriteUbo = nullptr;            // their block (pushed per batch)
+DkShader g_meshiVsh, g_shadowiVsh;
 DkShader g_meshVsh, g_meshcVsh, g_meshFsh, g_skyVsh, g_skyFsh, g_shadowVsh, g_shadowFsh, g_postVsh, g_postFsh;
 DkMemBlock g_dynMem = nullptr;
 uint32_t g_slice = 0;
@@ -166,6 +171,15 @@ constexpr uint32_t kMeshShaderData = 4096;
 DkMemBlock g_meshShaderUbo = nullptr;
 bool g_in3D = false, g_inShadow = false;
 Cull g_shadowCull = Cull::None;
+bool g_shadowInstanced = false;  // shadow pass: shadowi_vsh + its attributes bound (else shadow_vsh)
+// uploadInstances: a ring of kFrames slices (allocated at the first upload), this frame's runs
+constexpr uint32_t kInstanceBytes = 80;  // 16 floats of matrix + 4 of color
+DkMemBlock g_instMem = nullptr;
+uint32_t g_instSlice = 0, g_instUsed = 0;
+struct InstanceRun {
+    uint32_t offset, count;  // bytes into the frame's slice, instances
+};
+std::vector<InstanceRun> g_instRuns;
 // bloom chain (postProcess): RGBA16F levels at 1/2, 1/4... of the target, down and up
 struct BloomChain {
     int w = 0, h = 0, levels = 0;
@@ -181,7 +195,7 @@ struct State3D {
     bool noColor = false;
     TextureId tex = ~0u;
     bool valid = false;
-    int pipe = 0;  // bound vertex layout: 0 = Vertex3D (mesh_vsh), 1 = VertexColor3D (meshc_vsh)
+    int pipe = 0;  // bound vertex layout: 0 = Vertex3D (mesh_vsh), 1 = VertexColor3D (meshc_vsh), 2 = Vertex3D + instances (meshi_vsh)
     MeshShaderId program = 0;  // pipe 0: the app program bound (0 = mesh_vsh / mesh_fsh)
 } g_s3;
 std::string g_shotPath;
@@ -466,6 +480,8 @@ bool init(const Config& c) {
     load(&g_shadowVsh, nxk_shader_shadow_vsh, nxk_shader_shadow_vsh_size);
     load(&g_shadowFsh, nxk_shader_shadow_fsh, nxk_shader_shadow_fsh_size);
     load(&g_postVsh, nxk_shader_post_vsh, nxk_shader_post_vsh_size);
+    load(&g_meshiVsh, nxk_shader_meshi_vsh, nxk_shader_meshi_vsh_size);
+    load(&g_shadowiVsh, nxk_shader_shadowi_vsh, nxk_shader_shadowi_vsh_size);
     load(&g_postFsh, nxk_shader_post_fsh, nxk_shader_post_fsh_size);
 
     // per-frame memory: command memory, vertex stream, index stream
@@ -527,6 +543,8 @@ void shutdown() {
     g_meshes.clear();
     dkMemBlockDestroy(g_ubo3dMem);
     dkMemBlockDestroy(g_meshShaderUbo);
+    if (g_instMem) dkMemBlockDestroy(g_instMem);
+    g_instMem = nullptr;
     for (MeshShader& s : g_meshShaders) dkMemBlockDestroy(s.mem);
     g_meshShaders.clear();
     dkMemBlockDestroy(g_uboMem);
@@ -646,6 +664,8 @@ void beginFrame() {
     g_vtx = (Vertex*)(cpu + cmdBytes);
     g_idx = (uint16_t*)(cpu + cmdBytes + vtxBytes);
     g_vtxUsed = g_idxUsed = g_batchVertex = g_batchIndex = 0;
+    g_instUsed = 0;
+    g_instRuns.clear();
     g_boundValid = false;
     g_curShader = 0;
     g_fragMode = g_fragCutoff = -1;
@@ -896,9 +916,21 @@ void bindTex3D(uint32_t slot, TextureId id) {
 
 void bindMeshShaders(int pipe, MeshShaderId program = 0) {
     const MeshShader* app = !pipe && program && program <= g_meshShaders.size() ? &g_meshShaders[program - 1] : nullptr;
-    DkShader const* shaders[] = {app ? &app->vsh : pipe ? &g_meshcVsh : &g_meshVsh, app ? &app->fsh : &g_meshFsh};
+    DkShader const* shaders[] = {app ? &app->vsh : pipe == 2 ? &g_meshiVsh : pipe ? &g_meshcVsh : &g_meshVsh, app ? &app->fsh : &g_meshFsh};
     dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
-    DkVtxAttribState attribs[3] = {};
+    DkVtxAttribState attribs[8] = {};
+    if (pipe == 2) {
+        attribs[0].bufferId = 0; attribs[0].offset = 0; attribs[0].size = DkVtxAttribSize_3x32; attribs[0].type = DkVtxAttribType_Float;
+        attribs[1].bufferId = 0; attribs[1].offset = 12; attribs[1].size = DkVtxAttribSize_3x32; attribs[1].type = DkVtxAttribType_Float;
+        attribs[2].bufferId = 0; attribs[2].offset = 24; attribs[2].size = DkVtxAttribSize_2x32; attribs[2].type = DkVtxAttribType_Float;
+        for (int k = 0; k < 5; k++) {  // matrix columns, color
+            attribs[3 + k].bufferId = 1; attribs[3 + k].offset = 16 * k; attribs[3 + k].size = DkVtxAttribSize_4x32; attribs[3 + k].type = DkVtxAttribType_Float;
+        }
+        dkCmdBufBindVtxAttribState(g_cmd, attribs, 8);
+        DkVtxBufferState vbs[2] = {{(uint32_t)sizeof(Vertex3D), 0}, {kInstanceBytes, 1}};
+        dkCmdBufBindVtxBufferState(g_cmd, vbs, 2);
+        return;
+    }
     if (pipe) {
         attribs[0].bufferId = 0; attribs[0].offset = 0; attribs[0].size = DkVtxAttribSize_3x32; attribs[0].type = DkVtxAttribType_Float;
         attribs[1].bufferId = 0; attribs[1].offset = 12; attribs[1].size = DkVtxAttribSize_2x32; attribs[1].type = DkVtxAttribType_Float;
@@ -1223,6 +1255,51 @@ void drawMesh(MeshId id, const Draw3D& d) {
     g_stats.indices += m.indexCount;
 }
 
+InstancesId uploadInstances(const float* matrices, const float* colors, uint32_t count) {
+    if (!g_inFrame || !matrices || !count) return 0;
+    if (!g_instMem) {
+        g_instSlice = alignUp(g_cfg.instanceBytes ? g_cfg.instanceBytes : (4u << 20), DK_MEMBLOCK_ALIGNMENT);
+        g_instMem = makeBlock(kFrames * g_instSlice, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        if (!g_instMem) return 0;
+    }
+    if (g_instUsed + count * kInstanceBytes > g_instSlice) return 0;  // ring full: dropped
+    float* dst = (float*)((uint8_t*)dkMemBlockGetCpuAddr(g_instMem) + (size_t)g_ring * g_instSlice + g_instUsed);
+    for (uint32_t i = 0; i < count; i++, dst += kInstanceBytes / 4) {
+        memcpy(dst, matrices + (size_t)i * 16, 64);
+        if (colors) memcpy(dst + 16, colors + (size_t)i * 4, 16);
+        else dst[16] = dst[17] = dst[18] = dst[19] = 1.0f;
+    }
+    g_instRuns.push_back({g_instUsed, count});
+    g_instUsed += count * kInstanceBytes;
+    return (InstancesId)g_instRuns.size();
+}
+
+static const InstanceRun* instanceRun(uint32_t id) {
+    return id && id <= g_instRuns.size() ? &g_instRuns[id - 1] : nullptr;
+}
+
+static DkGpuAddr instanceAddr(const InstanceRun& r) {
+    return dkMemBlockGetGpuAddr(g_instMem) + (DkGpuAddr)g_ring * g_instSlice + r.offset;
+}
+
+void drawMeshInstanced(MeshId id, const Draw3D& d, InstancesId instances) {
+    const InstanceRun* r = instanceRun(instances);
+    if (!g_in3D || !r || !id || id > g_meshes.size() || !g_meshes[id - 1].mem) return;
+    const Mesh& m = g_meshes[id - 1];
+    Draw3D di = d;
+    for (int i = 0; i < 16; i++) di.model[i] = i % 5 == 0 ? 1.0f : 0.0f;  // the normal matrix of prepareDraw: unused
+    di.shader = 0;
+    prepareDraw(di, 2);
+    DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem);
+    dkCmdBufBindVtxBuffer(g_cmd, 0, base + (m.dynamic ? (DkGpuAddr)g_ring * m.vertexBytes : 0), m.vertexBytes);
+    dkCmdBufBindVtxBuffer(g_cmd, 1, instanceAddr(*r), r->count * kInstanceBytes);
+    dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, base + m.indexOffset);
+    dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, m.indexCount, r->count, 0, 0, 0);
+    g_stats.drawCalls++;
+    g_stats.vertices += m.vertexCount * r->count;
+    g_stats.indices += m.indexCount * r->count;
+}
+
 void drawColored(const VertexColor3D* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount, const Draw3D& d) {
     if (!g_in3D || !vertices || !indices || !vertexCount || !indexCount) return;
     // the 2D stream's space (its batch is empty during a 3D pass): whole Vertex slots, 4-byte aligned
@@ -1310,25 +1387,60 @@ void beginShadowPass(TextureId map, const float viewProjection[16], float slopeB
     dkCmdBufPushConstants(g_cmd, ubo, kShadowUboSize, 0, 64, viewProjection);
     dkCmdBufBindUniformBuffer(g_cmd, DkStage_Vertex, 0, ubo, kShadowUboSize);
     g_inShadow = true;
+    g_shadowInstanced = false;
     g_shadowCull = (Cull)0xFF;  // rasterizer state bound by the first caster
+}
+
+// shadow_vsh (one position attribute) or shadowi_vsh (+ the instance matrix)
+static void bindShadowShaders(bool instanced) {
+    if (g_shadowInstanced == instanced) return;
+    g_shadowInstanced = instanced;
+    DkShader const* shaders[] = {instanced ? &g_shadowiVsh : &g_shadowVsh, &g_shadowFsh};
+    dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
+    DkVtxAttribState attribs[5] = {};
+    attribs[0].bufferId = 0; attribs[0].offset = 0; attribs[0].size = DkVtxAttribSize_3x32; attribs[0].type = DkVtxAttribType_Float;
+    for (int k = 0; k < 4; k++) {
+        attribs[1 + k].bufferId = 1; attribs[1 + k].offset = 16 * k; attribs[1 + k].size = DkVtxAttribSize_4x32; attribs[1 + k].type = DkVtxAttribType_Float;
+    }
+    dkCmdBufBindVtxAttribState(g_cmd, attribs, instanced ? 5 : 1);
+    DkVtxBufferState vbs[2] = {{(uint32_t)sizeof(Vertex3D), 0}, {kInstanceBytes, 1}};
+    dkCmdBufBindVtxBufferState(g_cmd, vbs, instanced ? 2 : 1);
+}
+
+static void bindShadowCull(Cull cull) {
+    if (cull == g_shadowCull) return;
+    DkRasterizerState rs;
+    dkRasterizerStateDefaults(&rs);
+    rs.cullMode = cull == Cull::Back ? DkFace_Back : cull == Cull::Front ? DkFace_Front : DkFace_None;
+    rs.frontFace = DkFrontFace_CCW;
+    rs.depthClampEnable = 1;  // casters in front of the light's near plane still occlude (pancaking)
+    rs.depthBiasEnableMask = DkPolygonFlag_Fill;
+    dkCmdBufBindRasterizerState(g_cmd, &rs);
+    g_shadowCull = cull;
+}
+
+void drawShadowCasterInstanced(MeshId id, uint32_t instances, Cull cull) {
+    const InstanceRun* r = instanceRun(instances);
+    if (!g_inShadow || !r || !id || id > g_meshes.size() || !g_meshes[id - 1].mem) return;
+    const Mesh& m = g_meshes[id - 1];
+    bindShadowShaders(true);
+    bindShadowCull(cull);
+    DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem);
+    dkCmdBufBindVtxBuffer(g_cmd, 0, base + (m.dynamic ? (DkGpuAddr)g_ring * m.vertexBytes : 0), m.vertexBytes);
+    dkCmdBufBindVtxBuffer(g_cmd, 1, instanceAddr(*r), r->count * kInstanceBytes);
+    dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, base + m.indexOffset);
+    dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, m.indexCount, r->count, 0, 0, 0);
+    g_stats.drawCalls++;
 }
 
 void drawShadowCaster(MeshId id, const float model[16], Cull cull) {
     if (!g_inShadow || !id || id > g_meshes.size() || !g_meshes[id - 1].mem) return;
     const Mesh& m = g_meshes[id - 1];
+    bindShadowShaders(false);
     const float* M = model;
     float det = M[0] * (M[5] * M[10] - M[6] * M[9]) - M[4] * (M[1] * M[10] - M[2] * M[9]) + M[8] * (M[1] * M[6] - M[2] * M[5]);
     if (det < 0 && cull != Cull::None) cull = cull == Cull::Back ? Cull::Front : Cull::Back;
-    if (cull != g_shadowCull) {
-        DkRasterizerState rs;
-        dkRasterizerStateDefaults(&rs);
-        rs.cullMode = cull == Cull::Back ? DkFace_Back : cull == Cull::Front ? DkFace_Front : DkFace_None;
-        rs.frontFace = DkFrontFace_CCW;
-        rs.depthClampEnable = 1;  // casters in front of the light's near plane still occlude (pancaking)
-        rs.depthBiasEnableMask = DkPolygonFlag_Fill;
-        dkCmdBufBindRasterizerState(g_cmd, &rs);
-        g_shadowCull = cull;
-    }
+    bindShadowCull(cull);
     dkCmdBufPushConstants(g_cmd, dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize + kDrawUboSize, kShadowUboSize, 64, 64, model);
     DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem);
     dkCmdBufBindVtxBuffer(g_cmd, 0, base + (m.dynamic ? (DkGpuAddr)g_ring * m.vertexBytes : 0), m.vertexBytes);

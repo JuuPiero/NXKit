@@ -29,6 +29,7 @@ struct Config {
     uint32_t vertexBytes = 4u << 20;   // stream space per frame in flight
     uint32_t indexBytes = 1u << 20;
     uint32_t commandBytes = 1u << 20;
+    uint32_t instanceBytes = 4u << 20;  // gfx3d.h uploadInstances, per frame in flight (80 bytes per instance; allocated at the first upload)
 };
 
 bool init(const Config& c = {});
