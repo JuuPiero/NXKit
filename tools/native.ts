@@ -22,6 +22,8 @@ export function nxkitPaths(root?: string) {
     include: path.join(native, 'include'),
     sources: fs.readdirSync(src).filter((f) => /\.(c|cpp)$/.test(f)).map((f) => path.join(src, f)),
     shaders: path.join(native, 'shaders'),
+    /** DejaVu Sans (free license, assets/fonts/DejaVu-LICENSE.txt): a default font for text baking */
+    defaultFont: path.join(r, 'assets', 'fonts', 'DejaVuSans.ttf'),
   };
 }
 
@@ -79,6 +81,8 @@ export interface ShaderSource {
 
 export interface BuildOptions {
   toolchain?: Toolchain;
+  /** NXKit checkout (consumers that bundle this module must pass it: import.meta.url is then theirs) */
+  kitRoot?: string;
   /** output name (<outDir>/<name>.nro) */
   name: string;
   outDir: string;
@@ -133,7 +137,9 @@ function stale(obj: string, dep: string, src: string): boolean {
   const t = fs.statSync(obj).mtimeMs;
   if (fs.statSync(src).mtimeMs > t) return true;
   const text = fs.readFileSync(dep, 'utf8').replace(/\\\r?\n/g, ' ');
-  const files = text.slice(text.indexOf(':') + 1).trim().split(/(?<!\\)\s+/).map((f) => f.replace(/\\ /g, ' ')).filter(Boolean);
+  // the target ends at ": " (Windows paths have drive colons)
+  const sep = text.search(/:\s/);
+  const files = text.slice(sep + 1).trim().split(/(?<!\\)\s+/).map((f) => f.replace(/\\ /g, ' ')).filter(Boolean);
   for (const f of files) {
     try {
       if (fs.statSync(f).mtimeMs > t) return true;
@@ -180,7 +186,7 @@ export async function buildNro(o: BuildOptions): Promise<BuildResult> {
   const log = o.log ?? (() => {});
   const errors = checkToolchain(t);
   if (errors.length) throw new Error(errors.join('\n'));
-  const kit = nxkitPaths();
+  const kit = nxkitPaths(o.kitRoot);
   fs.mkdirSync(o.objDir, { recursive: true });
   fs.mkdirSync(o.outDir, { recursive: true });
 

@@ -12,7 +12,9 @@ Nintendo Switch homebrew kit (libnx + deko3d) shared by TypeScript engines' Swit
 - Scratch / test output only under E:/App/TEMP (never drive C).
 
 ## deko3d notes
-- Device flags: origin upper-left, depth 0..1 → NDC y = -1 is the top row; texture rows top-down.
+- Device flags: origin upper-left, depth 0..1. Clip space keeps GL's convention (NDC y = +1 is the TOP row:
+  OriginUpperLeft only moves window coordinates — scissor, fragcoord), so 2D transforms negate y
+  (beginTarget). Render-target rows and texture rows are both top-down.
 - Descriptor updates go through the command buffer (`dkCmdBufPushData`) + a descriptor-cache barrier,
   so they are ordered with the draws; samplers are written once by the CPU before the first frame.
 - Per-frame memory (commands, vertex / index streams) is one CPU-uncached block sliced per frame in
@@ -24,3 +26,11 @@ Nintendo Switch homebrew kit (libnx + deko3d) shared by TypeScript engines' Swit
 - Emulator: Eden (`eden-cli`, SDL frontend) built from F:/Workspace/Source/eden-nx2 out of tree in
   E:/App/TEMP/switch/eden-build. Portable data dir = `user/` next to the exe (create it before the first
   run, or Eden writes to %AppData%): sdmc is `user/sdmc`. Apps write screenshots / logs there.
+- Keep that Eden build (owner). Its config must stay on Vulkan (`backend=1`): a run with `-n` saves backend=2 (Null)
+  and then nothing is drawn (in-guest screenshots come out black). The fork needed local fixes to run at all
+  (SDL3 app callbacks), plus local test aids: `EDEN_SHOTS=ms,ms EDEN_SHOT_DIR=dir` saves the emulated screen
+  from Eden's renderer, `crash.txt` = symbolized stack of an emulator crash. The emulator keeps running after
+  the guest exits: run it under `timeout`.
+- In-guest read-back (`requestScreenshot`: dkCmdBufCopyImageToBuffer) works in Eden.
+- tools/native.ts is bundled by engines: pass `kitRoot` to `buildNro` / `nxkitPaths` (import.meta.url is then the
+  bundle's). Dependency files (.d) have Windows drive colons: the target ends at ": ".
