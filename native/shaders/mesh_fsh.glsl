@@ -5,6 +5,7 @@
 layout (location = 0) in vec3 vWorld;
 layout (location = 1) in vec3 vNormal;
 layout (location = 2) in vec2 vUv;
+layout (location = 3) in vec4 vColor;
 
 layout (location = 0) out vec4 outColor;
 
@@ -130,7 +131,7 @@ float shadowFactor(vec3 N) {
 }
 
 void main() {
-    vec4 base = color;
+    vec4 base = color * vColor;
     if (surface.w > 0.5) {
         vec4 t = texture(mainTex, vUv);
         base *= vec4(toLinear(t.rgb), t.a);

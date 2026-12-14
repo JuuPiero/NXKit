@@ -8,6 +8,7 @@ layout (location = 2) in vec2 inUv;
 layout (location = 0) out vec3 vWorld;
 layout (location = 1) out vec3 vNormal;
 layout (location = 2) out vec2 vUv;
+layout (location = 3) out vec4 vColor;  // meshc_vsh: the vertex color
 
 struct Light {
     vec4 position;   // xyz, w = type (0 directional, 1 point, 2 spot)
@@ -46,5 +47,6 @@ void main() {
     vWorld = w.xyz;
     vNormal = mat3(normal0.xyz, normal1.xyz, normal2.xyz) * inNormal;
     vUv = inUv * uvTransform.xy + uvTransform.zw;
+    vColor = vec4(1.0);
     gl_Position = viewProj * w;
 }

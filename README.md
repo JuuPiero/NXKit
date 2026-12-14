@@ -18,7 +18,8 @@ native/include/nxk/   header C++
   gfx.h        2D trên deko3d: texture RGBA8, render texture, tam giác theo lô (blend mode, scissor,
                stencil mask), đọc framebuffer ra BMP (ảnh chụp cho test)
   gfx3d.h      3D trong frame của gfx.h: mesh tĩnh trên GPU (vị trí, pháp tuyến, uv) và mesh động (createDynamicMesh /
-               updateMesh: một bản đỉnh cho mỗi frame đang bay, cho skinning trên CPU), depth test, shading
+               updateMesh: một bản đỉnh cho mỗi frame đang bay, cho skinning trên CPU), tam giác có màu theo đỉnh vẽ thẳng từ
+               stream của frame (drawColored: sprite / chữ / mesh của package trong cảnh 3D), depth test, shading
                metallic / roughness (Lambert + GGX), đèn directional / point / spot, ambient bán cầu, phản chiếu
                panorama môi trường, trời (panorama hoặc gradient), fog tuyến tính, output transform (curve LUT,
                color filter, saturation, vignette); begin3D / drawMesh / end3D rồi vẽ 2D tiếp; shadow map (depth

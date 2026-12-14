@@ -25,6 +25,14 @@ struct Vertex3D {
 };
 static_assert(sizeof(Vertex3D) == 32, "vertex layout");
 
+// colored triangles streamed per draw (drawColored): sprites, texts, package meshes in a 3D view
+struct VertexColor3D {
+    float x, y, z;
+    float u, v;      // multiplied by Draw3D::uvTransform
+    uint32_t color;  // bytes R, G, B, A: sRGB, straight alpha (multiplies Draw3D::color, linearized)
+};
+static_assert(sizeof(VertexColor3D) == 24, "vertex layout");
+
 using MeshId = uint32_t;  // 0 = none
 
 // a static mesh in GPU memory (copied: the arrays can be freed)
@@ -146,6 +154,9 @@ void orthographic(float halfWidth, float halfHeight, float zNear, float zFar, fl
 
 void begin3D(const View3D& view);
 void drawMesh(MeshId mesh, const Draw3D& draw);
+// triangles copied into this frame's stream (between begin3D and end3D; dropped when the stream is full). Shaded like
+// drawMesh; lit draws have no normals: use unlit
+void drawColored(const VertexColor3D* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount, const Draw3D& draw);
 void end3D();
 
 }  // namespace gfx
