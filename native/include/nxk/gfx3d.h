@@ -1,0 +1,109 @@
+// NXKit - 3D layer of nxk::gfx (deko3d): static GPU meshes drawn with depth test inside a frame of gfx.h.
+//
+// A 3D pass sits between gfx::beginTarget and the 2D draws that follow it:
+//   gfx::beginTarget(...); gfx::clear(..., true);   // also clears depth
+//   gfx::begin3D(view);                              // optional sky, then meshes
+//   gfx::drawMesh(mesh, draw); ...
+//   gfx::end3D();                                    // 2D state restored (gfx::draw works again)
+//
+// Conventions: right-handed world, column-major 4 x 4 matrices (m[col * 4 + row]), clip z in [0, 1]
+// (the device uses DepthZeroToOne: build projections with perspective() / orthographic()). Counter-
+// clockwise triangles are front faces. Colors are linear; lighting is a metallic / roughness model with
+// GGX specular (lights given as radiance: what reaches a surface facing the light, before the 1 / pi of
+// the Lambert term). The image is written through the view's output transform (an optional per-channel
+// curve texture, else the sRGB encoding), so 2D drawn afterwards is in display values as usual.
+#pragma once
+#include <nxk/gfx.h>
+
+namespace nxk {
+namespace gfx {
+
+struct Vertex3D {
+    float x, y, z;
+    float nx, ny, nz;
+    float u, v;  // multiplied by Draw3D::uvTransform; v 0 = the first row of the texture
+};
+static_assert(sizeof(Vertex3D) == 32, "vertex layout");
+
+using MeshId = uint32_t;  // 0 = none
+
+// a static mesh in GPU memory (copied: the arrays can be freed)
+MeshId createMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount);
+void destroyMesh(MeshId m);
+size_t meshBytes();
+
+enum class LightType : uint8_t { Directional, Point, Spot };
+
+struct Light3D {
+    LightType type = LightType::Directional;
+    float position[3] = {0, 0, 0};
+    float direction[3] = {0, 0, -1};  // where the light points (directional, spot)
+    float color[3] = {1, 1, 1};       // radiance, linear
+    float range = 10;                 // point / spot: 0 = unlimited
+    float decay = 2;                  // point / spot: distance falloff exponent
+    float spotOuter = 0.5f;           // spot: half angle of the cone (radians)
+    float spotInner = 0.4f;           // spot: half angle of the full-intensity core
+};
+constexpr int kMaxLights3D = 16;
+
+// how the final linear color becomes display values
+struct OutputTransform {
+    TextureId curve = 0;           // 256 x 1 texture: x = linear value 0..1 -> display value per channel (0: sRGB encoding)
+    float colorFilter[3] = {1, 1, 1};  // after the curve
+    float saturation = 1;
+    float vignette = 0;            // intensity (0 = off)
+    float vignetteSmoothness = 0.2f;
+    float vignetteCenter[2] = {0.5f, 0.5f};
+    float vignetteColor[3] = {0, 0, 0};
+    bool vignetteRounded = false;
+};
+
+struct View3D {
+    float view[16];        // world -> view
+    float projection[16];  // view -> clip (perspective() / orthographic())
+    float cameraPosition[3];
+    bool orthographic = false;
+    // ambient: hemisphere irradiance (linear) from the sky above / the ground below
+    float ambientSky[3] = {0, 0, 0}, ambientGround[3] = {0, 0, 0};
+    // environment (reflections, sky): an equirectangular texture (u = atan2(x, -z) / 2pi + 0.5, v = acos(y) / pi,
+    // texels in sRGB); 0 = the ambient colors stand for it
+    TextureId environment = 0;
+    float environmentIntensity = 1;
+    // sky: 0 = none (keep the clear color), 1 = the environment texture (or the gradient below when there is none)
+    int sky = 0;
+    float skyTop[3] = {0.1f, 0.2f, 0.5f}, skyHorizon[3] = {0.6f, 0.7f, 0.8f}, skyGround[3] = {0.1f, 0.1f, 0.1f};
+    bool fog = false;
+    float fogColor[3] = {0.5f, 0.5f, 0.5f};
+    float fogNear = 0, fogFar = 100;  // linear fog over the view depth
+    OutputTransform output;
+    int lightCount = 0;
+    Light3D lights[kMaxLights3D];
+};
+
+enum class Cull : uint8_t { Back, Front, None };
+
+struct Draw3D {
+    float model[16];             // local -> world
+    float color[4] = {1, 1, 1, 1};  // linear rgb, alpha
+    float emission[3] = {0, 0, 0};
+    float metallic = 0, roughness = 0.5f;
+    bool unlit = false;
+    float alphaCutoff = 0;       // texels below are discarded (0 = off)
+    TextureId texture = 0;       // sRGB texels, straight alpha (0 = white)
+    float uvTransform[4] = {1, 1, 0, 0};  // uv * xy + zw
+    Blend blend = Blend::None;   // None = opaque; Normal / Add / Multiply...: color x alpha blended
+    Cull cull = Cull::Back;
+    bool depthWrite = true;
+    bool depthTest = true;
+};
+
+// projection matrices for clip z in [0, 1] (fovY in radians)
+void perspective(float fovY, float aspect, float zNear, float zFar, float out[16]);
+void orthographic(float halfWidth, float halfHeight, float zNear, float zFar, float out[16]);
+
+void begin3D(const View3D& view);
+void drawMesh(MeshId mesh, const Draw3D& draw);
+void end3D();
+
+}  // namespace gfx
+}  // namespace nxk

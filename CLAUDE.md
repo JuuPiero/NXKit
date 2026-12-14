@@ -38,3 +38,11 @@ Nintendo Switch homebrew kit (libnx + deko3d) shared by TypeScript engines' Swit
 - In-guest read-back (`requestScreenshot`: dkCmdBufCopyImageToBuffer) works in Eden.
 - tools/native.ts is bundled by engines: pass `kitRoot` to `buildNro` / `nxkitPaths` (import.meta.url is then the
   bundle's). Dependency files (.d) have Windows drive colons: the target ends at ": ".
+- gfx3d (3D layer): front faces are counter-clockwise in object space with `DkFrontFace_CCW` even though the device
+  uses OriginUpperLeft (deko3d accounts for it) — check a new mesh generator's winding by its normal, not by eye
+  (examples/cubes once had clockwise faces and "fixed" it by flipping the rasterizer: three.js meshes vanished).
+  begin3D binds its own shaders / UBOs (Frame at binding 0, Draw at 1) / vertex layout; end3D (also called by
+  beginTarget / endFrame) restores the 2D state through `bind2D()` — new state either pass sets must be undone
+  there. The UBO blocks are written out in every 3D shader file (uam has no #include): keep them identical to
+  `FrameUbo` / `DrawUbo` in gfx.cpp. Kit shaders are found by name: every `<name>_vsh.glsl` / `_fsh.glsl` in
+  native/shaders becomes `nxk_shader_<name>_vsh` / `_fsh`.

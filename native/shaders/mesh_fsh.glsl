@@ -1,0 +1,166 @@
+#version 460
+// NXKit 3D meshes: metallic / roughness shading (Lambert + GGX), hemisphere ambient, environment reflections,
+// linear fog, then the output transform (curve or sRGB, color filter, saturation, vignette). Premultiplied output.
+
+layout (location = 0) in vec3 vWorld;
+layout (location = 1) in vec3 vNormal;
+layout (location = 2) in vec2 vUv;
+
+layout (location = 0) out vec4 outColor;
+
+layout (binding = 0) uniform sampler2D mainTex;
+layout (binding = 1) uniform sampler2D envTex;
+layout (binding = 2) uniform sampler2D curveTex;
+
+struct Light {
+    vec4 position;
+    vec4 color;
+    vec4 direction;
+    vec4 params;
+};
+layout (std140, binding = 0) uniform Frame {
+    mat4 viewProj;
+    mat4 invViewProj;
+    vec4 cameraPos;
+    vec4 cameraDir;
+    vec4 ambientSky;
+    vec4 ambientGround;
+    vec4 fogColor;
+    vec4 fogParams;
+    vec4 outParams;
+    vec4 colorFilter;
+    vec4 vignetteColor;
+    vec4 viewportInfo;
+    vec4 skyTop, skyHorizon, skyGround;
+    vec4 counts;
+    Light lights[16];
+};
+layout (std140, binding = 1) uniform Draw {
+    mat4 model;
+    vec4 normal0, normal1, normal2;
+    vec4 color;
+    vec4 emission;
+    vec4 surface;
+    vec4 uvTransform;
+};
+
+const float PI = 3.14159265;
+
+vec3 toLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
+vec3 toSrgb(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
+
+vec2 panoUv(vec3 d) { return vec2(atan(d.x, -d.z) / (2.0 * PI) + 0.5, acos(clamp(d.y, -1.0, 1.0)) / PI); }
+
+vec3 hemisphere(vec3 n) { return mix(ambientGround.rgb, ambientSky.rgb, n.y * 0.5 + 0.5); }
+
+// radiance seen along direction d by a surface of this roughness (no prefiltered levels: blurred towards the ambient)
+vec3 environment(vec3 d, float rough) {
+    vec3 amb = hemisphere(d) / PI;
+    if (ambientGround.w < 0.5) return amb;
+    vec3 e = toLinear(texture(envTex, panoUv(d)).rgb) * ambientSky.w;
+    return mix(e, amb, clamp(rough * 1.2, 0.0, 1.0));
+}
+
+float ggx(float NdH, float a) {
+    float a2 = a * a;
+    float d = NdH * NdH * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+float visibility(float NdL, float NdV, float a) {
+    float a2 = a * a;
+    float gv = NdL * sqrt(a2 + (1.0 - a2) * NdV * NdV);
+    float gl = NdV * sqrt(a2 + (1.0 - a2) * NdL * NdL);
+    return 0.5 / max(gv + gl, 1e-5);
+}
+vec3 fresnel(vec3 f0, float VdH) { return f0 + (1.0 - f0) * pow(1.0 - VdH, 5.0); }
+// split-sum environment BRDF, analytic fit (Karis)
+vec3 envBRDF(vec3 f0, float rough, float NdV) {
+    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+    vec4 r = rough * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * NdV)) * r.x + r.y;
+    vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + ab.y;
+}
+
+vec3 outputTransform(vec3 c) {
+    c = max(c, vec3(0.0));
+    if (outParams.y > 0.5) {
+        vec3 x = clamp(c, 0.0, 1.0) * (255.0 / 256.0) + 0.5 / 256.0;
+        c = vec3(texture(curveTex, vec2(x.r, 0.5)).r, texture(curveTex, vec2(x.g, 0.5)).r, texture(curveTex, vec2(x.b, 0.5)).r);
+    } else {
+        c = toSrgb(clamp(c, 0.0, 1.0));
+    }
+    c *= colorFilter.rgb;
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c = mix(vec3(l), c, outParams.x);
+    if (outParams.z > 0.0) {
+        vec2 uv = gl_FragCoord.xy * viewportInfo.zw;
+        vec2 d = abs(uv - viewportInfo.xy) * outParams.z;
+        if (colorFilter.w > 0.5) d.x *= vignetteColor.w;
+        float f = pow(clamp(1.0 - dot(d, d), 0.0, 1.0), outParams.w * 5.0 + 1e-4);
+        c *= mix(vignetteColor.rgb, vec3(1.0), f);
+    }
+    return clamp(c, 0.0, 1.0);
+}
+
+void main() {
+    vec4 base = color;
+    if (surface.w > 0.5) {
+        vec4 t = texture(mainTex, vUv);
+        base *= vec4(toLinear(t.rgb), t.a);
+    }
+    if (surface.z > 0.0 && base.a < surface.z) discard;
+    vec3 c;
+    if (emission.w > 0.5) {
+        c = base.rgb;
+    } else {
+        vec3 N = normalize(vNormal);
+        if (!gl_FrontFacing) N = -N;
+        vec3 V = cameraPos.w > 0.5 ? -cameraDir.xyz : normalize(cameraPos.xyz - vWorld);
+        float metallic = surface.x;
+        float rough = clamp(surface.y, 0.04, 1.0);
+        float a = rough * rough;
+        vec3 diffuse = base.rgb * (1.0 - metallic);
+        vec3 f0 = mix(vec3(0.04), base.rgb, metallic);
+        float NdV = max(dot(N, V), 1e-4);
+        vec3 direct = vec3(0.0);
+        int n = int(counts.x);
+        for (int i = 0; i < n; i++) {
+            Light li = lights[i];
+            vec3 L;
+            float atten = 1.0;
+            if (li.position.w < 0.5) {
+                L = -li.direction.xyz;
+            } else {
+                vec3 lv = li.position.xyz - vWorld;
+                float d = max(length(lv), 1e-4);
+                L = lv / d;
+                atten = 1.0 / max(pow(d, li.params.y), 0.01);
+                if (li.color.w > 0.0) {
+                    float r = d / li.color.w;
+                    float w = clamp(1.0 - r * r * r * r, 0.0, 1.0);
+                    atten *= w * w;
+                }
+                if (li.position.w > 1.5) atten *= smoothstep(li.direction.w, li.params.x, dot(-L, li.direction.xyz));
+            }
+            float NdL = dot(N, L);
+            if (NdL <= 0.0 || atten <= 0.0) continue;
+            vec3 radiance = li.color.rgb * (atten * NdL);
+            vec3 H = normalize(L + V);
+            float NdH = max(dot(N, H), 0.0), VdH = max(dot(V, H), 0.0);
+            vec3 F = fresnel(f0, VdH);
+            direct += radiance * (diffuse / PI + F * (ggx(NdH, a) * visibility(NdL, NdV, a)));
+        }
+        vec3 R = reflect(-V, N);
+        vec3 ambient = hemisphere(N) * diffuse / PI;
+        vec3 spec = environment(R, rough) * envBRDF(f0, rough, NdV);
+        c = direct + ambient + spec;
+    }
+    c += emission.rgb;
+    if (fogColor.w > 0.5) {
+        float depth = dot(vWorld - cameraPos.xyz, cameraDir.xyz);
+        c = mix(c, fogColor.rgb, smoothstep(fogParams.x, fogParams.y, depth));
+    }
+    outColor = vec4(outputTransform(c) * base.a, base.a);
+}

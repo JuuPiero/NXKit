@@ -190,10 +190,12 @@ export async function buildNro(o: BuildOptions): Promise<BuildResult> {
   fs.mkdirSync(o.objDir, { recursive: true });
   fs.mkdirSync(o.outDir, { recursive: true });
 
-  const kitShaders: ShaderSource[] = [
-    { file: path.join(kit.shaders, 'sprite_vsh.glsl'), stage: 'vert', symbol: 'nxk_shader_sprite_vsh' },
-    { file: path.join(kit.shaders, 'sprite_fsh.glsl'), stage: 'frag', symbol: 'nxk_shader_sprite_fsh' },
-  ];
+  // every <name>_vsh.glsl / <name>_fsh.glsl of the kit → nxk_shader_<name>_vsh / _fsh
+  const kitShaders: ShaderSource[] = fs
+    .readdirSync(kit.shaders)
+    .filter((f) => /_(vsh|fsh)\.glsl$/.test(f))
+    .sort()
+    .map((f) => ({ file: path.join(kit.shaders, f), stage: f.endsWith('_vsh.glsl') ? 'vert' : 'frag', symbol: `nxk_shader_${f.slice(0, -5)}` }));
   const shaderSrc = await compileShaders(t, [...kitShaders, ...(o.shaders ?? [])], o.objDir);
   const sources = [...(o.noKitSources ? [] : kit.sources), ...o.sources, shaderSrc];
 
