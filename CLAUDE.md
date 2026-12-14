@@ -31,6 +31,10 @@ Nintendo Switch homebrew kit (libnx + deko3d) shared by TypeScript engines' Swit
   (SDL3 app callbacks), plus local test aids: `EDEN_SHOTS=ms,ms EDEN_SHOT_DIR=dir` saves the emulated screen
   from Eden's renderer, `crash.txt` = symbolized stack of an emulator crash. The emulator keeps running after
   the guest exits: run it under `timeout`.
+- Networking in Eden needs `airplane_mode=false` in `[Services]` of `user/config/sdl2-config.ini` (otherwise
+  `socket()` fails with ENOTCONN); guest 127.0.0.1 then reaches the host PC.
+- audio.cpp: the mixing callback runs on the audio thread (prio 0x2B, any core): it must not call `platform::log`
+  (not thread-safe) and must lock what the game thread changes.
 - In-guest read-back (`requestScreenshot`: dkCmdBufCopyImageToBuffer) works in Eden.
 - tools/native.ts is bundled by engines: pass `kitRoot` to `buildNro` / `nxkitPaths` (import.meta.url is then the
   bundle's). Dependency files (.d) have Windows drive colons: the target ends at ": ".

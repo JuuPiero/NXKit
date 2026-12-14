@@ -18,6 +18,9 @@ native/include/nxk/   header C++
   gfx.h        2D trên deko3d: texture RGBA8, render texture, tam giác theo lô (blend mode, scissor,
                stencil mask), đọc framebuffer ra BMP (ảnh chụp cho test)
   input.h      nút / cần analog / cảm ứng, input kịch bản (addReplay)
+  audio.h      xuất âm thanh: audout 48 kHz stereo s16, luồng riêng gọi hàm trộn của app cho từng buffer
+  net.h        mạng (socket BSD của libnx): TCP / UDP không chặn, WebSocket (client + server), HTTP/1.1 client
+               (chỉ http:// / ws://), cập nhật mỗi frame bằng update()
 native/src/           phần cài đặt (biên dịch vào mọi app)
 native/shaders/       GLSL của kit, biên dịch bằng uam lúc build rồi nhúng vào app
 tools/native.ts       build: biên dịch song song (cache object theo -MMD), shader uam, link libnx + deko3d,
