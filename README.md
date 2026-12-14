@@ -1,0 +1,41 @@
+# NXKit
+
+Bộ công cụ cho **build target Nintendo Switch** (homebrew `.nro`, libnx + deko3d) của các engine viết bằng
+TypeScript. NXKit không phụ thuộc engine: lớp nền tảng (thời gian, log, file romfs / sdmc), lớp vẽ 2D trên
+deko3d, input (tay cầm + màn hình cảm ứng, input kịch bản cho test) và công cụ build (devkitA64 → `.nro`).
+Không có tên của engine nào bên trong.
+
+## Cài đặt
+
+devkitPro với nhóm `switch-dev` (libnx, devkitA64, `uam`, `elf2nro`, `nacptool`) và gói `deko3d`. Đường dẫn lấy từ
+`DEVKITPRO`, nếu không có thì thử `C:/devkitPro`, `E:/App/devkitPro`...
+
+## Cấu trúc
+
+```
+native/include/nxk/   header C++
+  platform.h   thời gian, log (svcOutputDebugString + file), đọc / ghi file
+  gfx.h        2D trên deko3d: texture RGBA8, render texture, tam giác theo lô (blend mode, scissor,
+               stencil mask), đọc framebuffer ra BMP (ảnh chụp cho test)
+  input.h      nút / cần analog / cảm ứng, input kịch bản (addReplay)
+native/src/           phần cài đặt (biên dịch vào mọi app)
+native/shaders/       GLSL của kit, biên dịch bằng uam lúc build rồi nhúng vào app
+tools/native.ts       build: biên dịch song song (cache object theo -MMD), shader uam, link libnx + deko3d,
+                      nacptool + elf2nro (icon, romfs)
+examples/             app mẫu (examples/build.ts <tên>)
+```
+
+## Chạy ví dụ
+
+```sh
+node --experimental-strip-types examples/build.ts sprites <thư mục ra>
+```
+
+`sprites` vẽ quad có texture với mọi blend mode, stencil mask, render texture và scissor, chụp
+`sdmc:/nxk_sprites_30.bmp` / `_90.bmp` rồi tự thoát ở frame 120 (chạy tự động trong emulator).
+
+## Quy ước
+
+- Tọa độ vẽ: pixel của target, gốc trên-trái, y hướng xuống. Hàng của texture lưu từ trên xuống.
+- Màu đỉnh: byte R, G, B, A đã nhân alpha. Texture `premultiplied = false` được nhân alpha trong shader.
+- Màn hình: framebuffer 1280 x 720 (handheld).

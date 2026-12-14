@@ -1,0 +1,70 @@
+// NXKit - 2D GPU layer on deko3d: one screen (the swapchain), textures, render textures, a streamed
+// triangle batcher with blend modes, scissor and stencil masks, and framebuffer read-back.
+//
+// Coordinates: target pixels, origin top-left, y down. Texture rows are stored top-down (row 0 =
+// v 0). Colors are premultiplied RGBA bytes (0xAABBGGRR in memory order R, G, B, A).
+#pragma once
+#include <cstddef>
+#include <cstdint>
+
+namespace nxk {
+namespace gfx {
+
+struct Vertex {
+    float x, y, u, v;
+    uint32_t color;  // bytes R, G, B, A (premultiplied)
+};
+static_assert(sizeof(Vertex) == 20, "vertex layout");
+
+enum class Blend : uint8_t { Normal, Add, Multiply, Screen, None, Min, Max, Subtract, Erase };
+enum class Filter : uint8_t { Nearest, Linear };
+enum class Wrap : uint8_t { Clamp, Repeat, Mirror };
+enum class StencilMode : uint8_t { Off, Test, WriteIncr, WriteDecr };
+
+using TextureId = uint32_t;  // 0 = none (draws the white texture)
+
+struct Config {
+    int width = 1280, height = 720;  // framebuffer size
+    uint32_t vertexBytes = 4u << 20;   // stream space per frame in flight
+    uint32_t indexBytes = 1u << 20;
+    uint32_t commandBytes = 1u << 20;
+};
+
+bool init(const Config& c = {});
+void shutdown();
+int screenWidth();
+int screenHeight();
+
+// textures: RGBA8 pixels, rows top-down; `premultiplied` = colors already multiplied by alpha
+TextureId createTexture(int w, int h, const void* rgba, bool premultiplied, Filter f = Filter::Linear, Wrap wrap = Wrap::Clamp);
+void updateTexture(TextureId t, const void* rgba);  // whole image, same size
+void setSampler(TextureId t, Filter f, Wrap wrap);
+TextureId createRenderTexture(int w, int h, Filter f = Filter::Linear);
+void destroyTexture(TextureId t);
+int textureWidth(TextureId t);
+int textureHeight(TextureId t);
+size_t textureBytes();
+
+// frame
+void beginFrame();
+// target: 0 = the screen. `view` = world rectangle shown in the w x h viewport (x, y, w, h; y down)
+void beginTarget(TextureId target, int w, int h, const float view[4]);
+void clear(float r, float g, float b, float a, bool stencil);
+void setScissor(const int* rect /* x, y, w, h in target pixels, null = off */);
+void setStencil(StencilMode mode, uint8_t ref);
+// triangles: `indices` index into `vertices` (copied into the stream)
+void draw(const Vertex* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount,
+          TextureId texture, Blend blend, uint8_t colorMask = 0xF);
+void endFrame();  // submits and presents
+
+// test screenshots: the screen as presented by the next endFrame, saved as a 24-bit BMP
+void requestScreenshot(const char* path);
+
+struct Stats {
+    uint32_t drawCalls = 0, vertices = 0, indices = 0;
+    float gpuWaitMs = 0;
+};
+const Stats& lastFrameStats();
+
+}  // namespace gfx
+}  // namespace nxk

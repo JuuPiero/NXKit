@@ -1,0 +1,26 @@
+# NXKit — notes for Claude
+
+Nintendo Switch homebrew kit (libnx + deko3d) shared by TypeScript engines' Switch build targets
+(first user: PiaEngine `com.pia.switch`). README.md (Vietnamese) describes the layout.
+
+## Rules
+- Engine-independent: no engine names (Pia, Undot...) in code or docs; engine choices are parameters.
+- Independent of the 3DS libraries (DSKit, TwoDS, ThreeDS, Opengl3DS): never include or copy their code.
+- Reply to the owner in Vietnamese; code comments English. Local commits only, never push.
+- Toolchain: devkitPro at E:/App/devkitPro on the owner's machine (`defaultDevkitPro()` finds it).
+  Build tools run with Node 22: `node --experimental-strip-types examples/build.ts sprites <outDir>`.
+- Scratch / test output only under E:/App/TEMP (never drive C).
+
+## deko3d notes
+- Device flags: origin upper-left, depth 0..1 → NDC y = -1 is the top row; texture rows top-down.
+- Descriptor updates go through the command buffer (`dkCmdBufPushData`) + a descriptor-cache barrier,
+  so they are ordered with the draws; samplers are written once by the CPU before the first frame.
+- Per-frame memory (commands, vertex / index streams) is one CPU-uncached block sliced per frame in
+  flight and guarded by a fence; never write a slice whose fence has not signalled.
+- Images get their own memory blocks with the offset aligned to the layout's alignment.
+- Shaders: GLSL 4.60 compiled by `uam` at build time and embedded as byte arrays (tools/native.ts).
+
+## Testing
+- Emulator: Eden (`eden-cli`, SDL frontend) built from F:/Workspace/Source/eden-nx2 out of tree in
+  E:/App/TEMP/switch/eden-build. Portable data dir = `user/` next to the exe (create it before the first
+  run, or Eden writes to %AppData%): sdmc is `user/sdmc`. Apps write screenshots / logs there.

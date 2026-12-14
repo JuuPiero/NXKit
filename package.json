@@ -1,0 +1,6 @@
+{
+  "name": "nxkit",
+  "private": true,
+  "type": "module",
+  "description": "Nintendo Switch homebrew kit (libnx + deko3d): platform layer, 2D GPU layer, input, build driver for TypeScript engines"
+}
