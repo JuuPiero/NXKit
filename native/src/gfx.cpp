@@ -48,7 +48,8 @@ struct State {
     TextureId tex = ~0u;
     Blend blend = Blend::Normal;
     uint8_t colorMask = 0xF;
-    bool operator==(const State& o) const { return tex == o.tex && blend == o.blend && colorMask == o.colorMask; }
+    float cutoff = 0;
+    bool operator==(const State& o) const { return tex == o.tex && blend == o.blend && colorMask == o.colorMask && cutoff == o.cutoff; }
 };
 
 Config g_cfg;
@@ -84,7 +85,8 @@ uint32_t g_vtxUsed = 0, g_idxUsed = 0;
 uint32_t g_batchVertex = 0, g_batchIndex = 0;  // start of the pending batch
 State g_state, g_bound;
 bool g_boundValid = false;
-float g_fragMode = -1;
+float g_fragMode = -1, g_fragCutoff = -1;
+float g_cutoff = 0;  // setAlphaCutoff
 int g_targetW = 0, g_targetH = 0;
 StencilMode g_stencil = StencilMode::Off;
 uint8_t g_stencilRef = 0;
@@ -224,12 +226,16 @@ void flush() {
         TextureId id = s.tex ? s.tex : g_white;
         const Tex& t = g_tex[id - 1];
         dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 0, dkMakeTextureHandle(id, samplerIndex(t.filter, t.wrap)));
+    }
+    {
+        const Tex& t = g_tex[(s.tex ? s.tex : g_white) - 1];
         float mode = t.premultiplied ? 0.0f : 1.0f;
-        if (mode != g_fragMode) {
-            float data[4] = {mode, 0, 0, 0};
+        if (mode != g_fragMode || s.cutoff != g_fragCutoff) {
+            float data[4] = {mode, s.cutoff, 0, 0};
             DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_uboMem) + kUboSize;
             dkCmdBufPushConstants(g_cmd, ubo, kUboSize, 0, sizeof data, data);
             g_fragMode = mode;
+            g_fragCutoff = s.cutoff;
         }
     }
     g_bound = s;
@@ -467,7 +473,7 @@ void beginFrame() {
     g_idx = (uint16_t*)(cpu + cmdBytes + vtxBytes);
     g_vtxUsed = g_idxUsed = g_batchVertex = g_batchIndex = 0;
     g_boundValid = false;
-    g_fragMode = -1;
+    g_fragMode = g_fragCutoff = -1;
     g_inFrame = true;
 
     g_fbSlot = dkQueueAcquireImage(g_queue, g_swap);
@@ -559,10 +565,12 @@ void setStencil(StencilMode mode, uint8_t ref) {
     g_boundValid = false;  // color write mask depends on the stencil mode
 }
 
+void setAlphaCutoff(float cutoff) { g_cutoff = cutoff > 0 ? cutoff : 0; }
+
 void draw(const Vertex* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount,
           TextureId texture, Blend blend, uint8_t colorMask) {
     if (!g_inFrame || vertexCount == 0 || indexCount == 0) return;
-    State s{texture, blend, colorMask};
+    State s{texture, blend, colorMask, g_cutoff};
     if (!(s == g_state)) {
         flush();
         g_state = s;

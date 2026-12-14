@@ -52,6 +52,8 @@ void beginTarget(TextureId target, int w, int h, const float view[4]);
 void clear(float r, float g, float b, float a, bool stencil);
 void setScissor(const int* rect /* x, y, w, h in target pixels, null = off */);
 void setStencil(StencilMode mode, uint8_t ref);
+// texels whose alpha x vertex alpha is below `cutoff` are discarded (0 = off): shaped stencil masks
+void setAlphaCutoff(float cutoff);
 // triangles: `indices` index into `vertices` (copied into the stream)
 void draw(const Vertex* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount,
           TextureId texture, Blend blend, uint8_t colorMask = 0xF);
