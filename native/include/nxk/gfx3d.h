@@ -29,6 +29,10 @@ using MeshId = uint32_t;  // 0 = none
 
 // a static mesh in GPU memory (copied: the arrays can be freed)
 MeshId createMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount);
+// a mesh whose vertices change every frame (CPU skinning, morphing): one vertex copy per frame in flight, written
+// by updateMesh between gfx::beginFrame and the draws that use it; indices fixed
+MeshId createDynamicMesh(uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount);
+void updateMesh(MeshId m, const Vertex3D* vertices);
 void destroyMesh(MeshId m);
 size_t meshBytes();
 

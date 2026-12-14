@@ -121,6 +121,8 @@ uint32_t g_streamVtxBytes = 0;
 struct Mesh {
     DkMemBlock mem = nullptr;
     uint32_t vertexCount = 0, indexCount = 0, indexOffset = 0, bytes = 0;
+    uint32_t vertexBytes = 0;  // one vertex copy (dynamic meshes: kFrames copies, the frame's at g_ring)
+    bool dynamic = false;
 };
 std::vector<Mesh> g_meshes;  // index = id - 1
 size_t g_meshBytes = 0;
@@ -804,17 +806,22 @@ void bindMeshPipeline() {
 
 }  // namespace
 
-MeshId createMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount) {
-    if (!g_dev || !vertices || !indices || !vertexCount || !indexCount) return 0;
+static MeshId makeMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, bool dynamic) {
+    if (!g_dev || (!vertices && !dynamic) || !indices || !vertexCount || !indexCount) return 0;
     Mesh m;
     m.vertexCount = vertexCount;
     m.indexCount = indexCount;
-    m.indexOffset = alignUp(vertexCount * (uint32_t)sizeof(Vertex3D), 256);
+    m.dynamic = dynamic;
+    m.vertexBytes = alignUp(vertexCount * (uint32_t)sizeof(Vertex3D), 256);
+    m.indexOffset = m.vertexBytes * (dynamic ? kFrames : 1);
     m.bytes = alignUp(m.indexOffset + indexCount * 4, DK_MEMBLOCK_ALIGNMENT);
     m.mem = makeBlock(m.bytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     if (!m.mem) return 0;
     uint8_t* cpu = (uint8_t*)dkMemBlockGetCpuAddr(m.mem);
-    memcpy(cpu, vertices, vertexCount * sizeof(Vertex3D));
+    for (int k = 0; k < (dynamic ? kFrames : 1); k++) {
+        if (vertices) memcpy(cpu + k * m.vertexBytes, vertices, vertexCount * sizeof(Vertex3D));
+        else memset(cpu + k * m.vertexBytes, 0, vertexCount * sizeof(Vertex3D));
+    }
     memcpy(cpu + m.indexOffset, indices, indexCount * 4);
     g_meshBytes += m.bytes;
     for (size_t i = 0; i < g_meshes.size(); i++)
@@ -824,6 +831,22 @@ MeshId createMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t
         }
     g_meshes.push_back(m);
     return (MeshId)g_meshes.size();
+}
+
+MeshId createMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount) {
+    return makeMesh(vertices, vertexCount, indices, indexCount, false);
+}
+
+MeshId createDynamicMesh(uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount) {
+    return makeMesh(nullptr, vertexCount, indices, indexCount, true);
+}
+
+void updateMesh(MeshId id, const Vertex3D* vertices) {
+    if (!id || id > g_meshes.size() || !g_meshes[id - 1].mem || !vertices) return;
+    const Mesh& m = g_meshes[id - 1];
+    if (!m.dynamic) return;
+    uint8_t* cpu = (uint8_t*)dkMemBlockGetCpuAddr(m.mem) + (size_t)g_ring * m.vertexBytes;
+    memcpy(cpu, vertices, m.vertexCount * sizeof(Vertex3D));
 }
 
 void destroyMesh(MeshId id) {
@@ -1011,7 +1034,7 @@ void drawMesh(MeshId id, const Draw3D& d) {
     s.valid = true;
     dkCmdBufPushConstants(g_cmd, dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize, kDrawUboSize, 0, sizeof u, &u);
     DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem);
-    dkCmdBufBindVtxBuffer(g_cmd, 0, base, m.indexOffset);
+    dkCmdBufBindVtxBuffer(g_cmd, 0, base + (m.dynamic ? (DkGpuAddr)g_ring * m.vertexBytes : 0), m.vertexBytes);
     dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, base + m.indexOffset);
     dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, m.indexCount, 1, 0, 0, 0);
     g_stats.drawCalls++;
@@ -1105,7 +1128,7 @@ void drawShadowCaster(MeshId id, const float model[16], Cull cull) {
     }
     dkCmdBufPushConstants(g_cmd, dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize + kDrawUboSize, kShadowUboSize, 64, 64, model);
     DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem);
-    dkCmdBufBindVtxBuffer(g_cmd, 0, base, m.indexOffset);
+    dkCmdBufBindVtxBuffer(g_cmd, 0, base + (m.dynamic ? (DkGpuAddr)g_ring * m.vertexBytes : 0), m.vertexBytes);
     dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, base + m.indexOffset);
     dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, m.indexCount, 1, 0, 0, 0);
     g_stats.drawCalls++;
