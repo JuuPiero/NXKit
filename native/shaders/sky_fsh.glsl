@@ -39,6 +39,7 @@ vec2 panoUv(vec3 d) { return vec2(atan(d.x, -d.z) / (2.0 * PI) + 0.5, acos(clamp
 
 vec3 outputTransform(vec3 c) {
     c = max(c, vec3(0.0));
+    if (outParams.y > 1.5) return min(c, vec3(60000.0));  // HDR target
     if (outParams.y > 0.5) {
         vec3 x = clamp(c, 0.0, 1.0) * (255.0 / 256.0) + 0.5 / 256.0;
         c = vec3(texture(curveTex, vec2(x.r, 0.5)).r, texture(curveTex, vec2(x.g, 0.5)).r, texture(curveTex, vec2(x.b, 0.5)).r);

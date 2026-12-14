@@ -11,6 +11,7 @@ layout (location = 0) out vec4 outColor;
 layout (binding = 0) uniform sampler2D mainTex;
 layout (binding = 1) uniform sampler2D envTex;
 layout (binding = 2) uniform sampler2D curveTex;
+layout (binding = 3) uniform sampler2DShadow shadowTex;
 
 struct Light {
     vec4 position;
@@ -34,6 +35,9 @@ layout (std140, binding = 0) uniform Frame {
     vec4 skyTop, skyHorizon, skyGround;
     vec4 counts;
     Light lights[16];
+    mat4 shadowMatrix;  // world -> the shadow map's clip space
+    vec4 shadowParams;  // light index (-1 = none), strength, 1 / map size, normal bias
+    vec4 shadowParams2; // depth bias, soft
 };
 layout (std140, binding = 1) uniform Draw {
     mat4 model;
@@ -42,6 +46,7 @@ layout (std140, binding = 1) uniform Draw {
     vec4 emission;
     vec4 surface;
     vec4 uvTransform;
+    vec4 extra;         // x = receives shadows
 };
 
 const float PI = 3.14159265;
@@ -85,6 +90,7 @@ vec3 envBRDF(vec3 f0, float rough, float NdV) {
 
 vec3 outputTransform(vec3 c) {
     c = max(c, vec3(0.0));
+    if (outParams.y > 1.5) return min(c, vec3(60000.0));  // HDR target: linear, transformed by postProcess
     if (outParams.y > 0.5) {
         vec3 x = clamp(c, 0.0, 1.0) * (255.0 / 256.0) + 0.5 / 256.0;
         c = vec3(texture(curveTex, vec2(x.r, 0.5)).r, texture(curveTex, vec2(x.g, 0.5)).r, texture(curveTex, vec2(x.b, 0.5)).r);
@@ -102,6 +108,25 @@ vec3 outputTransform(vec3 c) {
         c *= mix(vignetteColor.rgb, vec3(1.0), f);
     }
     return clamp(c, 0.0, 1.0);
+}
+
+// 1 = lit, 0 = in shadow (3 x 3 hardware-filtered taps when soft)
+float shadowFactor(vec3 N) {
+    vec4 p = shadowMatrix * vec4(vWorld + N * shadowParams.w, 1.0);
+    p.xyz /= p.w;
+    if (p.z <= 0.0 || p.z >= 1.0 || abs(p.x) >= 1.0 || abs(p.y) >= 1.0) return 1.0;
+    vec2 uv = vec2(p.x * 0.5 + 0.5, 0.5 - 0.5 * p.y);
+    float z = p.z - shadowParams2.x;
+    float s;
+    if (shadowParams2.y > 0.5) {
+        s = 0.0;
+        for (int y = -1; y <= 1; y++)
+            for (int x = -1; x <= 1; x++) s += texture(shadowTex, vec3(uv + vec2(x, y) * shadowParams.z, z));
+        s *= 1.0 / 9.0;
+    } else {
+        s = texture(shadowTex, vec3(uv, z));
+    }
+    return mix(1.0, s, shadowParams.y);
 }
 
 void main() {
@@ -126,6 +151,7 @@ void main() {
         float NdV = max(dot(N, V), 1e-4);
         vec3 direct = vec3(0.0);
         int n = int(counts.x);
+        int shadowLight = extra.x > 0.5 ? int(shadowParams.x) : -1;
         for (int i = 0; i < n; i++) {
             Light li = lights[i];
             vec3 L;
@@ -146,11 +172,16 @@ void main() {
             }
             float NdL = dot(N, L);
             if (NdL <= 0.0 || atten <= 0.0) continue;
+            if (i == shadowLight) {
+                atten *= shadowFactor(N);
+                if (atten <= 0.0) continue;
+            }
             vec3 radiance = li.color.rgb * (atten * NdL);
             vec3 H = normalize(L + V);
             float NdH = max(dot(N, H), 0.0), VdH = max(dot(V, H), 0.0);
             vec3 F = fresnel(f0, VdH);
-            direct += radiance * (diffuse / PI + F * (ggx(NdH, a) * visibility(NdL, NdV, a)));
+            // URP on half-precision platforms (Switch, mobile) clamps its specular term to 100 (light units without pi)
+            direct += radiance * (diffuse / PI + F * min(ggx(NdH, a) * visibility(NdL, NdV, a), 100.0 / PI));
         }
         vec3 R = reflect(-V, N);
         vec3 ambient = hemisphere(N) * diffuse / PI;

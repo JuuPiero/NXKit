@@ -28,6 +28,14 @@ extern const uint8_t nxk_shader_sky_vsh[];
 extern const uint32_t nxk_shader_sky_vsh_size;
 extern const uint8_t nxk_shader_sky_fsh[];
 extern const uint32_t nxk_shader_sky_fsh_size;
+extern const uint8_t nxk_shader_shadow_vsh[];
+extern const uint32_t nxk_shader_shadow_vsh_size;
+extern const uint8_t nxk_shader_shadow_fsh[];
+extern const uint32_t nxk_shader_shadow_fsh_size;
+extern const uint8_t nxk_shader_post_vsh[];
+extern const uint32_t nxk_shader_post_vsh_size;
+extern const uint8_t nxk_shader_post_fsh[];
+extern const uint32_t nxk_shader_post_fsh_size;
 
 namespace nxk {
 namespace gfx {
@@ -35,7 +43,8 @@ namespace {
 
 constexpr int kFrames = 2;
 constexpr uint32_t kMaxTextures = 4096;
-constexpr uint32_t kSamplers = 6;  // filter (2) x wrap (3)
+constexpr uint32_t kSamplers = 7;  // filter (2) x wrap (3), then the shadow-map compare sampler
+constexpr uint32_t kShadowSampler = 6;
 constexpr uint32_t kUboSize = DK_UNIFORM_BUF_ALIGNMENT;
 
 uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
@@ -49,6 +58,7 @@ struct Tex {
     int w = 0, h = 0;
     bool premultiplied = true;
     bool render = false;
+    bool depth = false;  // createShadowMap: the image is a depth buffer
     Filter filter = Filter::Linear;
     Wrap wrap = Wrap::Clamp;
     uint32_t bytes = 0;
@@ -71,7 +81,7 @@ DkImage g_fb[kFrames];
 DkImage g_ds;
 DkMemBlock g_codeMem = nullptr;
 DkShader g_vsh, g_fsh;
-DkShader g_meshVsh, g_meshFsh, g_skyVsh, g_skyFsh;
+DkShader g_meshVsh, g_meshFsh, g_skyVsh, g_skyFsh, g_shadowVsh, g_shadowFsh, g_postVsh, g_postFsh;
 DkMemBlock g_dynMem = nullptr;
 uint32_t g_slice = 0;
 DkCmdBuf g_cmd = nullptr;
@@ -99,6 +109,7 @@ bool g_boundValid = false;
 float g_fragMode = -1, g_fragCutoff = -1;
 float g_cutoff = 0;  // setAlphaCutoff
 int g_targetW = 0, g_targetH = 0;
+TextureId g_target = 0;  // the current beginTarget (0 = the screen)
 StencilMode g_stencil = StencilMode::Off;
 uint8_t g_stencilRef = 0;
 bool g_targetHasStencil = true;
@@ -113,10 +124,19 @@ struct Mesh {
 };
 std::vector<Mesh> g_meshes;  // index = id - 1
 size_t g_meshBytes = 0;
-constexpr uint32_t kFrameUboSize = 2048;  // mesh_vsh.glsl Frame (1408 bytes)
-constexpr uint32_t kDrawUboSize = 256;    // Draw (160 bytes)
-DkMemBlock g_ubo3dMem = nullptr;
-bool g_in3D = false;
+constexpr uint32_t kFrameUboSize = 2048;  // mesh_fsh.glsl Frame (1504 bytes)
+constexpr uint32_t kDrawUboSize = 256;    // Draw (176 bytes)
+constexpr uint32_t kShadowUboSize = 256;  // shadow_vsh.glsl Shadow (128 bytes)
+constexpr uint32_t kPostUboSize = 256;    // post_fsh.glsl Post (112 bytes)
+DkMemBlock g_ubo3dMem = nullptr;          // Frame, Draw, Shadow, Post
+bool g_in3D = false, g_inShadow = false;
+Cull g_shadowCull = Cull::None;
+// bloom chain (postProcess): RGBA16F levels at 1/2, 1/4... of the target, down and up
+struct BloomChain {
+    int w = 0, h = 0, levels = 0;
+    TextureId down[8] = {}, up[8] = {};
+} g_bloom;
+TextureId g_fxaaRT = 0;  // postProcess with FXAA: the composite's LDR image
 struct State3D {
     Blend blend = Blend::None;
     Cull cull = Cull::None;
@@ -188,7 +208,12 @@ void upload(Tex& t, const void* rgba) {
     dkMemBlockDestroy(staging);
 }
 
-void markDescriptor(TextureId id) { g_dirtyDescriptors.push_back(id); }
+void writeDescriptors();
+// textures created during a frame get their descriptor in this frame's command list (else at the next beginFrame)
+void markDescriptor(TextureId id) {
+    g_dirtyDescriptors.push_back(id);
+    if (g_inFrame) writeDescriptors();
+}
 
 void writeDescriptors() {
     if (g_dirtyDescriptors.empty()) return;
@@ -375,6 +400,10 @@ bool init(const Config& c) {
     load(&g_meshFsh, nxk_shader_mesh_fsh, nxk_shader_mesh_fsh_size);
     load(&g_skyVsh, nxk_shader_sky_vsh, nxk_shader_sky_vsh_size);
     load(&g_skyFsh, nxk_shader_sky_fsh, nxk_shader_sky_fsh_size);
+    load(&g_shadowVsh, nxk_shader_shadow_vsh, nxk_shader_shadow_vsh_size);
+    load(&g_shadowFsh, nxk_shader_shadow_fsh, nxk_shader_shadow_fsh_size);
+    load(&g_postVsh, nxk_shader_post_vsh, nxk_shader_post_vsh_size);
+    load(&g_postFsh, nxk_shader_post_fsh, nxk_shader_post_fsh_size);
 
     // per-frame memory: command memory, vertex stream, index stream
     g_vtxCap = c.vertexBytes / sizeof(Vertex);
@@ -387,7 +416,7 @@ bool init(const Config& c) {
 
     g_descMem = makeBlock((kMaxTextures + 1 + kSamplers) * sizeof(DkImageDescriptor), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     g_uboMem = makeBlock(2 * kUboSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
-    g_ubo3dMem = makeBlock(kFrameUboSize + kDrawUboSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    g_ubo3dMem = makeBlock(kFrameUboSize + kDrawUboSize + kShadowUboSize + kPostUboSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
 
     DkQueueMaker qm;
     dkQueueMakerDefaults(&qm, g_dev);
@@ -405,6 +434,15 @@ bool init(const Config& c) {
             s.wrapMode[0] = s.wrapMode[1] = s.wrapMode[2] = wm;
             dkSamplerDescriptorInitialize(&sd[f * 3 + w], &s);
         }
+    {
+        DkSampler s;  // shadow maps: depth comparison (1 = the reference is nearer), 2 x 2 filtered
+        dkSamplerDefaults(&s);
+        s.minFilter = s.magFilter = DkFilter_Linear;
+        s.wrapMode[0] = s.wrapMode[1] = s.wrapMode[2] = DkWrapMode_ClampToEdge;
+        s.compareEnable = true;
+        s.compareOp = DkCompareOp_Lequal;
+        dkSamplerDescriptorInitialize(&sd[kShadowSampler], &s);
+    }
 
     const uint32_t white = 0xFFFFFFFFu;
     g_white = createTexture(1, 1, &white, true, Filter::Nearest, Wrap::Clamp);
@@ -480,29 +518,34 @@ void setSampler(TextureId id, Filter f, Wrap wrap) {
     if (g_bound.tex == id) g_boundValid = false;
 }
 
-TextureId createRenderTexture(int w, int h, Filter f) {
+static TextureId makeRenderTexture(int w, int h, Filter f, Format format, bool depthStencil) {
     if (w <= 0 || h <= 0) return 0;
     TextureId id = allocId();
     if (!id) return 0;
     Tex& t = g_tex[id - 1];
     t = Tex();
     DkImageLayout layout;
-    layoutFor(&layout, w, h, DkImageFormat_RGBA8_Unorm, DkImageFlags_UsageRender);
+    layoutFor(&layout, w, h, format == Format::RGBA16F ? DkImageFormat_RGBA16_Float : DkImageFormat_RGBA8_Unorm, DkImageFlags_UsageRender);
     if (!makeImage(&t.image, &t.mem, layout)) return 0;
-    DkImageLayout dsLayout;
-    layoutFor(&dsLayout, w, h, DkImageFormat_Z24S8, DkImageFlags_UsageRender);
-    makeImage(&t.ds, &t.dsMem, dsLayout);
+    t.bytes = (uint32_t)dkImageLayoutGetSize(&layout);
+    if (depthStencil) {
+        DkImageLayout dsLayout;
+        layoutFor(&dsLayout, w, h, DkImageFormat_Z24S8, DkImageFlags_UsageRender);
+        makeImage(&t.ds, &t.dsMem, dsLayout);
+        t.bytes += (uint32_t)dkImageLayoutGetSize(&dsLayout);
+    }
     t.used = true;
     t.render = true;
     t.w = w;
     t.h = h;
     t.premultiplied = true;
     t.filter = f;
-    t.bytes = (uint32_t)(dkImageLayoutGetSize(&layout) + dkImageLayoutGetSize(&dsLayout));
     g_texBytes += t.bytes;
     markDescriptor(id);
     return id;
 }
+
+TextureId createRenderTexture(int w, int h, Filter f, Format format) { return makeRenderTexture(w, h, f, format, true); }
 
 void destroyTexture(TextureId id) {
     if (id == 0 || id > g_tex.size() || !g_tex[id - 1].used) return;
@@ -555,9 +598,12 @@ void beginFrame() {
 
 void beginTarget(TextureId target, int w, int h, const float view[4]) {
     if (g_in3D) end3D();
+    if (g_inShadow) endShadowPass();
     flush();
     DkImageView color, ds;
+    g_target = 0;
     if (target && target <= g_tex.size() && g_tex[target - 1].render) {
+        g_target = target;
         Tex& t = g_tex[target - 1];
         dkImageViewDefaults(&color, &t.image);
         dkImageViewDefaults(&ds, &t.ds);
@@ -624,7 +670,7 @@ void setAlphaCutoff(float cutoff) { g_cutoff = cutoff > 0 ? cutoff : 0; }
 
 void draw(const Vertex* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount,
           TextureId texture, Blend blend, uint8_t colorMask) {
-    if (!g_inFrame || g_in3D || vertexCount == 0 || indexCount == 0) return;
+    if (!g_inFrame || g_in3D || g_inShadow || vertexCount == 0 || indexCount == 0) return;
     State s{texture, blend, colorMask, g_cutoff};
     if (!(s == g_state)) {
         flush();
@@ -646,6 +692,7 @@ void draw(const Vertex* vertices, uint32_t vertexCount, const uint16_t* indices,
 void endFrame() {
     if (!g_inFrame) return;
     if (g_in3D) end3D();
+    if (g_inShadow) endShadowPass();
     flush();
     bool shot = !g_shotPath.empty();
     if (shot) {
@@ -719,13 +766,19 @@ struct FrameUbo {
     float outParams[4], colorFilter[4], vignetteColor[4], viewportInfo[4];
     float skyTop[4], skyHorizon[4], skyGround[4], counts[4];
     float lights[kMaxLights3D][16];
+    float shadowMatrix[16], shadowParams[4], shadowParams2[4];  // mesh_fsh only (the other blocks stop before)
 };
 static_assert(sizeof(FrameUbo) <= kFrameUboSize, "Frame UBO");
 struct DrawUbo {
     float model[16];
     float normal[12];
-    float color[4], emission[4], surface[4], uvTransform[4];
+    float color[4], emission[4], surface[4], uvTransform[4], extra[4];
 };
+struct PostUbo {
+    float texel[4], bloomParams[4], bloomTint[4];
+    float outParams[4], colorFilter[4], vignetteColor[4], viewportInfo[4];
+};
+static_assert(sizeof(PostUbo) <= kPostUboSize, "Post UBO");
 static_assert(sizeof(DrawUbo) <= kDrawUboSize, "Draw UBO");
 
 void set3(float* d, const float* s, float w) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = w; }
@@ -823,7 +876,7 @@ void begin3D(const View3D& v) {
     u.fogParams[1] = v.fogFar > v.fogNear ? v.fogFar : v.fogNear + 1e-3f;
     const OutputTransform& o = v.output;
     u.outParams[0] = o.saturation;
-    u.outParams[1] = o.curve ? 1.0f : 0.0f;
+    u.outParams[1] = v.hdr ? 2.0f : o.curve ? 1.0f : 0.0f;
     u.outParams[2] = o.vignette;
     u.outParams[3] = o.vignetteSmoothness;
     set3(u.colorFilter, o.colorFilter, o.vignetteRounded ? 1.0f : 0.0f);
@@ -849,6 +902,17 @@ void begin3D(const View3D& v) {
         L[12] = cosf(l.spotInner < l.spotOuter ? l.spotInner : l.spotOuter * 0.999f);
         L[13] = l.decay;
     }
+    const Shadow3D& sh = v.shadow;
+    const bool shadow = sh.map && sh.map <= g_tex.size() && g_tex[sh.map - 1].used && g_tex[sh.map - 1].depth && sh.light >= 0 && sh.light < n;
+    u.shadowParams[0] = shadow ? (float)sh.light : -1.0f;
+    if (shadow) {
+        memcpy(u.shadowMatrix, sh.matrix, sizeof u.shadowMatrix);
+        u.shadowParams[1] = sh.strength;
+        u.shadowParams[2] = 1.0f / (float)g_tex[sh.map - 1].w;
+        u.shadowParams[3] = sh.normalBias;
+        u.shadowParams2[0] = sh.depthBias;
+        u.shadowParams2[1] = sh.soft ? 1.0f : 0.0f;
+    }
     DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo3dMem);
     dkCmdBufPushConstants(g_cmd, ubo, kFrameUboSize, 0, sizeof u, &u);
     dkCmdBufBindUniformBuffer(g_cmd, DkStage_Vertex, 0, ubo, kFrameUboSize);
@@ -857,6 +921,8 @@ void begin3D(const View3D& v) {
     dkCmdBufBindUniformBuffer(g_cmd, DkStage_Fragment, 1, ubo + kFrameUboSize, kDrawUboSize);
     bindTex3D(1, env ? v.environment : 0);
     bindTex3D(2, o.curve);
+    // slot 3: the shadow map through the compare sampler (unread without a shadow: any depth-less handle will do)
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 3, dkMakeTextureHandle(shadow ? sh.map : g_white, shadow ? kShadowSampler : 0));
     fullScissor();
     g_boundValid = false;
 
@@ -908,6 +974,8 @@ void drawMesh(MeshId id, const Draw3D& d) {
     u.surface[2] = d.alphaCutoff;
     u.surface[3] = d.texture ? 1.0f : 0.0f;
     memcpy(u.uvTransform, d.uvTransform, sizeof u.uvTransform);
+    u.extra[0] = d.receiveShadows ? 1.0f : 0.0f;
+    u.extra[1] = u.extra[2] = u.extra[3] = 0;
 
     // mirrored transforms turn the winding around
     Cull cull = d.cull;
@@ -956,6 +1024,244 @@ void end3D() {
     g_in3D = false;
     bind2D();
     g_stencil = StencilMode::Off;
+    bindStencil();
+    g_boundValid = false;
+    g_fragMode = g_fragCutoff = -1;
+}
+
+// ---------------------------------------------------------------- shadow maps
+
+TextureId createShadowMap(int size) {
+    if (!g_dev || size <= 0) return 0;
+    TextureId id = allocId();
+    if (!id) return 0;
+    Tex& t = g_tex[id - 1];
+    t = Tex();
+    DkImageLayout layout;
+    layoutFor(&layout, size, size, DkImageFormat_ZF32, DkImageFlags_UsageRender);
+    if (!makeImage(&t.image, &t.mem, layout)) return 0;
+    t.used = true;
+    t.depth = true;
+    t.w = t.h = size;
+    t.bytes = (uint32_t)dkImageLayoutGetSize(&layout);
+    g_texBytes += t.bytes;
+    markDescriptor(id);
+    return id;
+}
+
+void beginShadowPass(TextureId map, const float viewProjection[16], float slopeBias, float constantBias) {
+    if (!g_inFrame || !map || map > g_tex.size() || !g_tex[map - 1].used || !g_tex[map - 1].depth) return;
+    if (g_in3D) end3D();
+    if (g_inShadow) endShadowPass();
+    flush();
+    Tex& t = g_tex[map - 1];
+    dkCmdBufBarrier(g_cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    DkImageView ds;
+    dkImageViewDefaults(&ds, &t.image);
+    dkCmdBufBindRenderTargets(g_cmd, nullptr, 0, &ds);
+    g_targetW = t.w;
+    g_targetH = t.h;
+    DkViewport vp = {0.0f, 0.0f, (float)t.w, (float)t.h, 0.0f, 1.0f};
+    dkCmdBufSetViewports(g_cmd, 0, &vp, 1);
+    fullScissor();
+    dkCmdBufClearDepthStencil(g_cmd, true, 1.0f, 0, 0);
+    DkShader const* shaders[] = {&g_shadowVsh, &g_shadowFsh};
+    dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
+    DkVtxAttribState attrib = {};
+    attrib.bufferId = 0; attrib.offset = 0; attrib.size = DkVtxAttribSize_3x32; attrib.type = DkVtxAttribType_Float;
+    dkCmdBufBindVtxAttribState(g_cmd, &attrib, 1);
+    DkVtxBufferState vbs = {sizeof(Vertex3D), 0};
+    dkCmdBufBindVtxBufferState(g_cmd, &vbs, 1);
+    DkDepthStencilState dss;
+    dkDepthStencilStateDefaults(&dss);
+    dss.depthTestEnable = 1;
+    dss.depthWriteEnable = 1;
+    dss.depthCompareOp = DkCompareOp_Lequal;
+    dss.stencilTestEnable = 0;
+    dkCmdBufBindDepthStencilState(g_cmd, &dss);
+    dkCmdBufSetDepthBias(g_cmd, constantBias, 0.0f, slopeBias);
+    DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize + kDrawUboSize;
+    dkCmdBufPushConstants(g_cmd, ubo, kShadowUboSize, 0, 64, viewProjection);
+    dkCmdBufBindUniformBuffer(g_cmd, DkStage_Vertex, 0, ubo, kShadowUboSize);
+    g_inShadow = true;
+    g_shadowCull = (Cull)0xFF;  // rasterizer state bound by the first caster
+}
+
+void drawShadowCaster(MeshId id, const float model[16], Cull cull) {
+    if (!g_inShadow || !id || id > g_meshes.size() || !g_meshes[id - 1].mem) return;
+    const Mesh& m = g_meshes[id - 1];
+    const float* M = model;
+    float det = M[0] * (M[5] * M[10] - M[6] * M[9]) - M[4] * (M[1] * M[10] - M[2] * M[9]) + M[8] * (M[1] * M[6] - M[2] * M[5]);
+    if (det < 0 && cull != Cull::None) cull = cull == Cull::Back ? Cull::Front : Cull::Back;
+    if (cull != g_shadowCull) {
+        DkRasterizerState rs;
+        dkRasterizerStateDefaults(&rs);
+        rs.cullMode = cull == Cull::Back ? DkFace_Back : cull == Cull::Front ? DkFace_Front : DkFace_None;
+        rs.frontFace = DkFrontFace_CCW;
+        rs.depthClampEnable = 1;  // casters in front of the light's near plane still occlude (pancaking)
+        rs.depthBiasEnableMask = DkPolygonFlag_Fill;
+        dkCmdBufBindRasterizerState(g_cmd, &rs);
+        g_shadowCull = cull;
+    }
+    dkCmdBufPushConstants(g_cmd, dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize + kDrawUboSize, kShadowUboSize, 64, 64, model);
+    DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem);
+    dkCmdBufBindVtxBuffer(g_cmd, 0, base, m.indexOffset);
+    dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, base + m.indexOffset);
+    dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, m.indexCount, 1, 0, 0, 0);
+    g_stats.drawCalls++;
+}
+
+void endShadowPass() {
+    if (!g_inShadow) return;
+    g_inShadow = false;
+    bind2D();  // the render target stays the map until the caller's beginTarget
+    g_boundValid = false;
+    g_fragMode = g_fragCutoff = -1;
+}
+
+// ---------------------------------------------------------------- HDR post-processing
+
+namespace {
+
+// binds `id` (a render texture, 0 = the screen) as the only color target of a post pass
+void bindPostTarget(TextureId id, int w, int h) {
+    dkCmdBufBarrier(g_cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    DkImageView color, ds;
+    bool hasDs = false;
+    if (id) {
+        Tex& t = g_tex[id - 1];
+        dkImageViewDefaults(&color, &t.image);
+        if (t.dsMem) dkImageViewDefaults(&ds, &t.ds), hasDs = true;
+    } else {
+        dkImageViewDefaults(&color, &g_fb[g_fbSlot]);
+        dkImageViewDefaults(&ds, &g_ds);
+        hasDs = true;
+    }
+    dkCmdBufBindRenderTarget(g_cmd, &color, hasDs ? &ds : nullptr);
+    DkViewport vp = {0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f};
+    dkCmdBufSetViewports(g_cmd, 0, &vp, 1);
+    DkScissor sc = {0, 0, (uint32_t)w, (uint32_t)h};
+    dkCmdBufSetScissors(g_cmd, 0, &sc, 1);
+}
+
+void postPass(TextureId target, int w, int h, TextureId src, TextureId second, PostUbo& u, float mode) {
+    bindPostTarget(target, w, h);
+    const Tex& s = g_tex[src - 1];
+    u.texel[0] = 1.0f / (float)s.w;
+    u.texel[1] = 1.0f / (float)s.h;
+    u.texel[2] = mode;
+    dkCmdBufPushConstants(g_cmd, dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize + kDrawUboSize + kShadowUboSize, kPostUboSize, 0, sizeof u, &u);
+    const uint32_t lin = samplerIndex(Filter::Linear, Wrap::Clamp);
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 0, dkMakeTextureHandle(src, lin));
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 1, dkMakeTextureHandle(second ? second : g_white, lin));
+    dkCmdBufDraw(g_cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+    g_stats.drawCalls++;
+}
+
+void ensureBloomChain(int w, int h) {
+    if (g_bloom.w == w && g_bloom.h == h && g_bloom.levels) return;
+    for (int i = 0; i < g_bloom.levels; i++) {
+        destroyTexture(g_bloom.down[i]);
+        if (g_bloom.up[i]) destroyTexture(g_bloom.up[i]);
+    }
+    g_bloom = BloomChain();
+    g_bloom.w = w;
+    g_bloom.h = h;
+    int lw = w / 2, lh = h / 2;
+    while (g_bloom.levels < 8 && lw >= 8 && lh >= 8) {
+        int i = g_bloom.levels++;
+        g_bloom.down[i] = makeRenderTexture(lw, lh, Filter::Linear, Format::RGBA16F, false);
+        g_bloom.up[i] = makeRenderTexture(lw, lh, Filter::Linear, Format::RGBA16F, false);
+        lw /= 2;
+        lh /= 2;
+    }
+}
+
+}  // namespace
+
+void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, bool fxaa) {
+    if (!g_inFrame || !hdr || hdr > g_tex.size() || !g_tex[hdr - 1].used) return;
+    if (g_in3D) end3D();
+    if (g_inShadow) return;
+    flush();
+    const TextureId target = g_target;
+    const int tw = g_targetW, th = g_targetH;
+    PostUbo u;
+    memset(&u, 0, sizeof u);
+    u.outParams[0] = o.saturation;
+    u.outParams[1] = o.curve ? 1.0f : 0.0f;
+    u.outParams[2] = o.vignette;
+    u.outParams[3] = o.vignetteSmoothness;
+    set3(u.colorFilter, o.colorFilter, o.vignetteRounded ? 1.0f : 0.0f);
+    set3(u.vignetteColor, o.vignetteColor, th > 0 ? (float)tw / (float)th : 1.0f);
+    u.viewportInfo[0] = o.vignetteCenter[0];
+    u.viewportInfo[1] = 1.0f - o.vignetteCenter[1];
+    u.viewportInfo[2] = tw > 0 ? 1.0f / (float)tw : 0;
+    u.viewportInfo[3] = th > 0 ? 1.0f / (float)th : 0;
+    const float knee = bloom.threshold * bloom.knee;
+    u.bloomParams[0] = bloom.threshold;
+    u.bloomParams[1] = knee > 1e-4f ? knee : 1e-4f;
+    u.bloomParams[2] = bloom.clamp;
+    u.bloomParams[3] = bloom.scatter < 0 ? 0 : bloom.scatter > 1 ? 1 : bloom.scatter;
+    for (int i = 0; i < 3; i++) u.bloomTint[i] = bloom.tint[i] * bloom.intensity;
+
+    // fixed state of every post pass: no vertices, no depth / stencil, no blending, the post shaders
+    DkShader const* shaders[] = {&g_postVsh, &g_postFsh};
+    dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
+    dkCmdBufBindVtxAttribState(g_cmd, nullptr, 0);
+    DkRasterizerState rs;
+    dkRasterizerStateDefaults(&rs);
+    rs.cullMode = DkFace_None;
+    dkCmdBufBindRasterizerState(g_cmd, &rs);
+    DkDepthStencilState dss;
+    dkDepthStencilStateDefaults(&dss);
+    dss.depthTestEnable = 0;
+    dss.depthWriteEnable = 0;
+    dss.stencilTestEnable = 0;
+    dkCmdBufBindDepthStencilState(g_cmd, &dss);
+    g_stencil = StencilMode::Off;
+    bindBlend(Blend::None, 0xF);
+    DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize + kDrawUboSize + kShadowUboSize;
+    dkCmdBufBindUniformBuffer(g_cmd, DkStage_Fragment, 0, ubo, kPostUboSize);
+    bindTex3D(2, o.curve);
+
+    TextureId bloomTex = 0;
+    const Tex& h = g_tex[hdr - 1];
+    if (bloom.intensity > 0) ensureBloomChain(h.w, h.h);
+    if (bloom.intensity > 0 && g_bloom.levels > 0) {
+        const BloomChain& B = g_bloom;
+        auto size = [&](int i, int& w, int& hh) { w = g_tex[B.down[i] - 1].w, hh = g_tex[B.down[i] - 1].h; };
+        int w, hh;
+        size(0, w, hh);
+        postPass(B.down[0], w, hh, hdr, 0, u, 0);
+        for (int i = 1; i < B.levels; i++) {
+            size(i, w, hh);
+            postPass(B.down[i], w, hh, B.down[i - 1], 0, u, 1);
+        }
+        TextureId lower = B.down[B.levels - 1];
+        for (int i = B.levels - 2; i >= 0; i--) {
+            size(i, w, hh);
+            postPass(B.up[i], w, hh, lower, B.down[i], u, 2);
+            lower = B.up[i];
+        }
+        bloomTex = lower;
+        u.bloomTint[3] = 1;
+    }
+    if (fxaa) {
+        if (g_fxaaRT && (g_tex[g_fxaaRT - 1].w != tw || g_tex[g_fxaaRT - 1].h != th)) destroyTexture(g_fxaaRT), g_fxaaRT = 0;
+        if (!g_fxaaRT) g_fxaaRT = makeRenderTexture(tw, th, Filter::Linear, Format::RGBA8, false);
+    }
+    if (fxaa && g_fxaaRT) {
+        postPass(g_fxaaRT, tw, th, hdr, bloomTex, u, 3);
+        postPass(target, tw, th, g_fxaaRT, 0, u, 4);
+    } else {
+        postPass(target, tw, th, hdr, bloomTex, u, 3);
+    }
+
+    // back to the caller's target in 2D state
+    g_targetW = tw;
+    g_targetH = th;
+    bind2D();
     bindStencil();
     g_boundValid = false;
     g_fragMode = g_fragCutoff = -1;

@@ -46,3 +46,9 @@ Nintendo Switch homebrew kit (libnx + deko3d) shared by TypeScript engines' Swit
   there. The UBO blocks are written out in every 3D shader file (uam has no #include): keep them identical to
   `FrameUbo` / `DrawUbo` in gfx.cpp. Kit shaders are found by name: every `<name>_vsh.glsl` / `_fsh.glsl` in
   native/shaders becomes `nxk_shader_<name>_vsh` / `_fsh`.
+  Only mesh_fsh declares the Frame tail after `lights` (shadow matrix / params) and Draw's `extra`: the other
+  shaders stop before them (a shorter block over the same buffer). Shadow pass / postProcess state is undone
+  through `bind2D()` too (postProcess also rebinds the caller's target, remembered by beginTarget in `g_target`).
+  Textures created during a frame write their descriptor into that frame's command list (`markDescriptor`).
+  Shadow maps are ZF32 images sampled through the compare sampler (index 6, Lequal); shadow casters are drawn with
+  depth clamp + slope bias. The bloom chain is created lazily per target size (RGBA16F, no depth).

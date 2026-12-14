@@ -46,6 +46,16 @@ struct Light3D {
 };
 constexpr int kMaxLights3D = 16;
 
+struct Shadow3D {
+    TextureId map = 0;         // createShadowMap texture, 0 = no shadows
+    float matrix[16];          // world -> the map's clip space (the shadow pass's viewProjection)
+    int light = 0;             // index into View3D::lights of the light it darkens
+    float strength = 1;        // 0..1
+    float normalBias = 0.05f;  // receiver offset along its normal (world units)
+    float depthBias = 0.0005f; // compared depth offset (clip z)
+    bool soft = true;          // 3 x 3 filtered taps, else one
+};
+
 // how the final linear color becomes display values
 struct OutputTransform {
     TextureId curve = 0;           // 256 x 1 texture: x = linear value 0..1 -> display value per channel (0: sRGB encoding)
@@ -76,6 +86,8 @@ struct View3D {
     float fogColor[3] = {0.5f, 0.5f, 0.5f};
     float fogNear = 0, fogFar = 100;  // linear fog over the view depth
     OutputTransform output;
+    bool hdr = false;  // write linear color (an RGBA16F target for postProcess) instead of the output transform
+    Shadow3D shadow;
     int lightCount = 0;
     Light3D lights[kMaxLights3D];
 };
@@ -95,7 +107,34 @@ struct Draw3D {
     Cull cull = Cull::Back;
     bool depthWrite = true;
     bool depthTest = true;
+    bool receiveShadows = true;
 };
+
+// ---- shadows: one depth map, rendered by a shadow pass, read by the lit shading of one light (filtered taps)
+
+// a depth texture for shadow passes (size x size, 32-bit float depth)
+TextureId createShadowMap(int size);
+
+// draws depth only into `map`; the caller begins its next target afterwards (gfx::beginTarget)
+void beginShadowPass(TextureId map, const float viewProjection[16], float slopeBias = 2.0f, float constantBias = 2.0f);
+void drawShadowCaster(MeshId mesh, const float model[16], Cull cull = Cull::Back);
+void endShadowPass();
+
+// ---- HDR + bloom: render a camera into an RGBA16F render texture with View3D::hdr, then postProcess() it into
+// the current target (bloom chain + the output transform)
+
+struct Bloom3D {
+    float intensity = 0;     // 0 = off
+    float threshold = 0.9f;  // linear
+    float knee = 0.5f;       // soft threshold (fraction of the threshold)
+    float scatter = 0.7f;    // 0..1: how far the glow spreads
+    float tint[3] = {1, 1, 1};
+    float clamp = 65000;     // brightest value entering the chain
+};
+
+// `hdr`: RGBA16F render texture of linear color; draws every pixel of the current target. `fxaa`: the result goes
+// through an LDR texture and FXAA (edge smoothing) on its way to the target
+void postProcess(TextureId hdr, const OutputTransform& output, const Bloom3D& bloom, bool fxaa = false);
 
 // projection matrices for clip z in [0, 1] (fovY in radians)
 void perspective(float fovY, float aspect, float zNear, float zFar, float out[16]);

@@ -20,7 +20,10 @@ native/include/nxk/   header C++
   gfx3d.h      3D trong frame của gfx.h: mesh tĩnh trên GPU (vị trí, pháp tuyến, uv), depth test, shading
                metallic / roughness (Lambert + GGX), đèn directional / point / spot, ambient bán cầu, phản chiếu
                panorama môi trường, trời (panorama hoặc gradient), fog tuyến tính, output transform (curve LUT,
-               color filter, saturation, vignette); begin3D / drawMesh / end3D rồi vẽ 2D tiếp
+               color filter, saturation, vignette); begin3D / drawMesh / end3D rồi vẽ 2D tiếp; shadow map (depth
+               float, pass riêng beginShadowPass / drawShadowCaster, PCF 3 x 3 cho một đèn); HDR + bloom
+               (render texture RGBA16F, postProcess: threshold mềm, downsample / upsample nửa độ phân giải, ghép
+               rồi output transform, FXAA tuỳ chọn)
   input.h      nút / cần analog / cảm ứng, input kịch bản (addReplay)
   audio.h      xuất âm thanh: audout 48 kHz stereo s16, luồng riêng gọi hàm trộn của app cho từng buffer
   net.h        mạng (socket BSD của libnx): TCP / UDP không chặn, WebSocket (client + server), HTTP/1.1 client

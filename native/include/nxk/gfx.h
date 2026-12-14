@@ -20,6 +20,7 @@ enum class Blend : uint8_t { Normal, Add, Multiply, Screen, None, Min, Max, Subt
 enum class Filter : uint8_t { Nearest, Linear };
 enum class Wrap : uint8_t { Clamp, Repeat, Mirror };
 enum class StencilMode : uint8_t { Off, Test, WriteIncr, WriteDecr };
+enum class Format : uint8_t { RGBA8, RGBA16F };  // render textures: RGBA16F = HDR (linear values above 1)
 
 using TextureId = uint32_t;  // 0 = none (draws the white texture)
 
@@ -39,7 +40,7 @@ int screenHeight();
 TextureId createTexture(int w, int h, const void* rgba, bool premultiplied, Filter f = Filter::Linear, Wrap wrap = Wrap::Clamp);
 void updateTexture(TextureId t, const void* rgba);  // whole image, same size
 void setSampler(TextureId t, Filter f, Wrap wrap);
-TextureId createRenderTexture(int w, int h, Filter f = Filter::Linear);
+TextureId createRenderTexture(int w, int h, Filter f = Filter::Linear, Format format = Format::RGBA8);
 void destroyTexture(TextureId t);
 int textureWidth(TextureId t);
 int textureHeight(TextureId t);
