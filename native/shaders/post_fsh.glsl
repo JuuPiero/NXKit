@@ -186,17 +186,21 @@ void main() {
         float e0 = eyeDepth(texture(depthTex, vUv).r);
         vec2 p = vUv * fogTexel.zw - 0.5;
         vec2 b = floor(p), f = p - b;
-        vec4 sum = vec4(0.0);
-        float wsum = 0.0;
+        vec4 sum = vec4(0.0), nearest = vec4(0.0, 0.0, 0.0, 1.0);
+        float wsum = 0.0, best = 3.4e38;
         for (int y = 0; y <= 1; y++)
             for (int x = 0; x <= 1; x++) {
                 vec2 tuv = (b + vec2(float(x), float(y)) + 0.5) * fogTexel.xy;
                 float bw = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);
-                float w = (bw + 1e-3) * exp(-abs(eyeDepth(texture(depthTex, tuv).r) - e0) / max(e0, 1e-3) * 30.0);
-                sum += texture(srcTex, tuv) * w;
+                float dd = abs(eyeDepth(texture(depthTex, tuv).r) - e0);
+                vec4 v = texture(srcTex, tuv);
+                if (dd < best) { best = dd; nearest = v; }
+                float w = (bw + 1e-3) * exp(-dd / max(e0, 1e-3) * 30.0);
+                sum += v * w;
                 wsum += w;
             }
-        outColor = sum / max(wsum, 1e-5);
+        // a thin near object between far texels: every weight underflows — the closest depth's texel, not black
+        outColor = wsum > 1e-20 ? sum / wsum : nearest;
     } else {
         vec4 h = texture(srcTex, vUv);
         vec3 c = h.rgb * exposureScale();
