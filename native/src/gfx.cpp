@@ -10,6 +10,7 @@
 #include <switch.h>
 #include <deko3d.h>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -189,7 +190,7 @@ const Grass3D* g_grassParams = nullptr;  // drawGrass: read by prepareDraw (pipe
 TextureId g_probeMaps[kMaxProbes3D] = {};
 int g_probeCount = 0;
 constexpr uint32_t kFrameUboSize = 4096;  // mesh_fsh.glsl Frame (3888 bytes)
-constexpr uint32_t kDrawUboSize = 512;    // Draw (272 bytes; uniform buffers are 256-byte aligned)
+constexpr uint32_t kDrawUboSize = 512;    // Draw (416 bytes; uniform buffers are 256-byte aligned)
 constexpr uint32_t kShadowUboSize = 256;  // shadow_vsh.glsl Shadow (128 bytes)
 constexpr uint32_t kPostUboSize = 1024;   // post_fsh.glsl Post (1008 bytes)
 DkMemBlock g_ubo3dMem = nullptr;          // Frame, Draw, Shadow, Post, the constant vertex streams
@@ -216,6 +217,14 @@ struct InstanceRun {
     uint32_t offset, count;  // bytes into the frame's slice, instances
 };
 std::vector<InstanceRun> g_instRuns;
+// createInstances: their own buffers; ids carry kStaticInstances
+constexpr uint32_t kStaticInstances = 0x80000000u;
+struct InstanceBuf {
+    DkMemBlock mem = nullptr;
+    InstanceRun run = {0, 0};
+    uint32_t bytes = 0;
+};
+std::vector<InstanceBuf> g_instBufs;  // index = (id & ~kStaticInstances) - 1
 // bloom chain (postProcess): RGBA16F levels at 1/2, 1/4... of the target, down and up
 struct BloomChain {
     int w = 0, h = 0, levels = 0;
@@ -688,6 +697,9 @@ void shutdown() {
     for (GrassBuf& b : g_grass)
         if (b.mem) dkMemBlockDestroy(b.mem);
     g_grass.clear();
+    for (InstanceBuf& b : g_instBufs)
+        if (b.mem) dkMemBlockDestroy(b.mem);
+    g_instBufs.clear();
     for (std::vector<DkMemBlock>& list : g_grassRetired) {
         for (DkMemBlock b : list) dkMemBlockDestroy(b);
         list.clear();
@@ -890,11 +902,12 @@ static void submitPartial() {
 
 bool isHalfTexture(TextureId t) { return t && t <= g_tex.size() && g_tex[t - 1].half; }
 
-bool readTexture(TextureId id, int x, int y, int w, int h, void* out) {
-    if (id > g_tex.size() || (id && (!g_tex[id - 1].used || g_tex[id - 1].cube || g_tex[id - 1].depth))) return false;
+// the raw texels of a rectangle (4 or 8 bytes each), valid until the next call; null = refused
+static const void* readRaw(TextureId id, int x, int y, int w, int h, bool& half) {
+    if (id > g_tex.size() || (id && (!g_tex[id - 1].used || g_tex[id - 1].cube || g_tex[id - 1].depth))) return nullptr;
     const int tw = id ? g_tex[id - 1].w : g_cfg.width, th = id ? g_tex[id - 1].h : g_cfg.height;
-    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > tw || y + h > th) return false;
-    const bool half = id && g_tex[id - 1].half;
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > tw || y + h > th) return nullptr;
+    half = id && g_tex[id - 1].half;
     static DkMemBlock mem = nullptr, cmdMem = nullptr;
     static DkCmdBuf cmd = nullptr;
     static uint32_t size = 0;
@@ -903,7 +916,7 @@ bool readTexture(TextureId id, int x, int y, int w, int h, void* out) {
         if (mem) dkMemBlockDestroy(mem);
         mem = makeBlock(bytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
         size = mem ? bytes : 0;
-        if (!mem) return false;
+        if (!mem) return nullptr;
     }
     if (!cmd) {
         cmdMem = makeBlock(DK_MEMBLOCK_ALIGNMENT, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
@@ -923,9 +936,32 @@ bool readTexture(TextureId id, int x, int y, int w, int h, void* out) {
     dkCmdBufCopyImageToBuffer(cmd, &view, &rect, &dst, 0);
     dkQueueSubmitCommands(g_queue, dkCmdBufFinishList(cmd));
     dkQueueWaitIdle(g_queue);
-    const void* src = dkMemBlockGetCpuAddr(mem);
+    return dkMemBlockGetCpuAddr(mem);
+}
+
+bool readTextureFloat(TextureId id, int x, int y, int w, int h, float* out) {
+    bool half = false;
+    const void* src = readRaw(id, x, y, w, h, half);
+    if (!src) return false;
+    const size_t n = (size_t)w * h * 4;
+    for (size_t i = 0; i < n; i++) {
+        if (!half) {
+            out[i] = ((const uint8_t*)src)[i] / 255.0f;
+            continue;
+        }
+        const uint32_t b = ((const uint16_t*)src)[i], e = b >> 10 & 31, m = b & 1023;
+        const float v = e == 0 ? (float)m / 16777216.0f : e == 31 ? (m ? 0.0f : 65504.0f) : ldexpf((float)(1024 + m), (int)e - 25);
+        out[i] = b & 0x8000 ? -v : v;
+    }
+    return true;
+}
+
+bool readTexture(TextureId id, int x, int y, int w, int h, void* out) {
+    bool half = false;
+    const void* src = readRaw(id, x, y, w, h, half);
+    if (!src) return false;
     if (!half) {
-        memcpy(out, src, bytes);
+        memcpy(out, src, (size_t)w * h * 4);
         return true;
     }
     static std::vector<uint8_t> lut;  // half float bits -> sRGB byte
@@ -1292,6 +1328,7 @@ struct DrawUbo {
     // grass_vsh (drawGrass): wind / tint; meshes: aux0 = the lightmap's uv1 transform (maps2[3] = lightmap bound)
     float aux0[4], aux1[4];
     float probe[4];  // reflection probes: first, second (-1 = the sky), weight of the first (x < 0 = none)
+    float sh[9][4];  // light probe: rgb; sh[0].w = intensity (0 = none: the rest isn't written)
 };
 struct PostUbo {
     float texel[4], bloomParams[4], bloomTint[4];
@@ -1698,6 +1735,14 @@ static void prepareDraw(const Draw3D& d, int pipe) {
     u.probe[2] = !probe1 ? 1.0f : d.probeWeight < 0 ? 0.0f : d.probeWeight > 1 ? 1.0f : d.probeWeight;
     u.probe[3] = d.blend == Blend::None ? 1.0f : 0.0f;  // opaque: alpha 1
 
+    uint32_t used = (uint32_t)offsetof(DrawUbo, sh) + 16;
+    u.sh[0][3] = 0;
+    if (d.lightProbe) {
+        for (int i = 0; i < 9; i++) set3(u.sh[i], d.lightProbe + i * 3, 0);
+        u.sh[0][3] = d.lightProbeIntensity > 0 ? d.lightProbeIntensity : 1e-6f;
+        used = sizeof u;
+    }
+
     // mirrored transforms turn the winding around (the front face changes, not the cull side: gl_FrontFacing stays right)
     const Cull cull = d.cull;
     const bool mirrored = det < 0;
@@ -1763,7 +1808,7 @@ static void prepareDraw(const Draw3D& d, int pipe) {
         s.program = program;
     }
     s.valid = true;
-    dkCmdBufPushConstants(g_cmd, dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize, kDrawUboSize, 0, sizeof u, &u);
+    dkCmdBufPushConstants(g_cmd, dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize, kDrawUboSize, 0, used, &u);
     if (program) {
         // the app program's block and textures (slots 4.., both stages)
         const uint32_t bytes = d.shaderData ? (d.shaderBytes < kMeshShaderData ? d.shaderBytes : kMeshShaderData) : 0;
@@ -1832,6 +1877,38 @@ void drawMeshRanges(MeshId id, const Draw3D& d, const IndexRange* ranges, uint32
     }
 }
 
+static void writeInstances(float* dst, const float* matrices, const float* colors, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++, dst += kInstanceBytes / 4) {
+        memcpy(dst, matrices + (size_t)i * 16, 64);
+        if (colors) memcpy(dst + 16, colors + (size_t)i * 4, 16);
+        else dst[16] = dst[17] = dst[18] = dst[19] = 1.0f;
+    }
+}
+
+InstancesId createInstances(const float* matrices, const float* colors, uint32_t count) {
+    if (!g_dev || !matrices || !count) return 0;
+    InstanceBuf b;
+    b.run.count = count;
+    b.bytes = alignUp(count * kInstanceBytes, DK_MEMBLOCK_ALIGNMENT);
+    b.mem = makeBlock(b.bytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    if (!b.mem) return 0;
+    writeInstances((float*)dkMemBlockGetCpuAddr(b.mem), matrices, colors, count);
+    g_meshBytes += b.bytes;
+    size_t i = 0;
+    while (i < g_instBufs.size() && g_instBufs[i].mem) i++;
+    if (i == g_instBufs.size()) g_instBufs.push_back(b);
+    else g_instBufs[i] = b;
+    return (InstancesId)(i + 1) | kStaticInstances;
+}
+
+void destroyInstances(InstancesId id) {
+    const uint32_t i = id & ~kStaticInstances;
+    if (!(id & kStaticInstances) || !i || i > g_instBufs.size() || !g_instBufs[i - 1].mem) return;
+    g_meshBytes -= g_instBufs[i - 1].bytes;
+    g_grassRetired[g_ring].push_back(g_instBufs[i - 1].mem);
+    g_instBufs[i - 1] = InstanceBuf();
+}
+
 InstancesId uploadInstances(const float* matrices, const float* colors, uint32_t count) {
     if (!g_inFrame || !matrices || !count) return 0;
     if (!g_instMem) {
@@ -1841,21 +1918,22 @@ InstancesId uploadInstances(const float* matrices, const float* colors, uint32_t
     }
     if (g_instUsed + count * kInstanceBytes > g_instSlice) return 0;  // ring full: dropped
     float* dst = (float*)((uint8_t*)dkMemBlockGetCpuAddr(g_instMem) + (size_t)g_ring * g_instSlice + g_instUsed);
-    for (uint32_t i = 0; i < count; i++, dst += kInstanceBytes / 4) {
-        memcpy(dst, matrices + (size_t)i * 16, 64);
-        if (colors) memcpy(dst + 16, colors + (size_t)i * 4, 16);
-        else dst[16] = dst[17] = dst[18] = dst[19] = 1.0f;
-    }
+    writeInstances(dst, matrices, colors, count);
     g_instRuns.push_back({g_instUsed, count});
     g_instUsed += count * kInstanceBytes;
     return (InstancesId)g_instRuns.size();
 }
 
 static const InstanceRun* instanceRun(uint32_t id) {
+    if (id & kStaticInstances) {
+        const uint32_t i = id & ~kStaticInstances;
+        return i && i <= g_instBufs.size() && g_instBufs[i - 1].mem ? &g_instBufs[i - 1].run : nullptr;
+    }
     return id && id <= g_instRuns.size() ? &g_instRuns[id - 1] : nullptr;
 }
 
-static DkGpuAddr instanceAddr(const InstanceRun& r) {
+static DkGpuAddr instanceAddr(uint32_t id, const InstanceRun& r) {
+    if (id & kStaticInstances) return dkMemBlockGetGpuAddr(g_instBufs[(id & ~kStaticInstances) - 1].mem);
     return dkMemBlockGetGpuAddr(g_instMem) + (DkGpuAddr)g_ring * g_instSlice + r.offset;
 }
 
@@ -1868,7 +1946,7 @@ void drawMeshInstanced(MeshId id, const Draw3D& d, InstancesId instances) {
     di.shader = 0;
     prepareDraw(di, 2);
     DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem);
-    bindMeshStreams(m, d.vertexColors, instanceAddr(*r), r->count * kInstanceBytes);
+    bindMeshStreams(m, d.vertexColors, instanceAddr(instances, *r), r->count * kInstanceBytes);
     dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, base + m.indexOffset);
     dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, m.indexCount, r->count, 0, 0, 0);
     g_stats.drawCalls++;
@@ -2067,7 +2145,7 @@ void drawShadowCasterInstanced(MeshId id, uint32_t instances, Cull cull) {
     bindShadowCull(cull);
     DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem);
     dkCmdBufBindVtxBuffer(g_cmd, 0, base + (m.dynamic ? (DkGpuAddr)g_ring * m.vertexBytes : 0), m.vertexBytes);
-    dkCmdBufBindVtxBuffer(g_cmd, 1, instanceAddr(*r), r->count * kInstanceBytes);
+    dkCmdBufBindVtxBuffer(g_cmd, 1, instanceAddr(instances, *r), r->count * kInstanceBytes);
     dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, base + m.indexOffset);
     dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, m.indexCount, r->count, 0, 0, 0);
     g_stats.drawCalls++;

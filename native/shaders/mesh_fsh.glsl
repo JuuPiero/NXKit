@@ -68,6 +68,7 @@ layout (std140, binding = 1) uniform Draw {
     vec4 maps2;         // occlusion strength, occlusion channel (1 = G), occlusion map
     vec4 aux0, aux1;    // (vertex stages: lightmap uv1 transform, grass wind)
     vec4 probe;         // reflection probes: first, second (-1 = the sky), weight of the first (x < 0 = none)
+    vec4 probeSH[9];         // light probe (L2 spherical harmonics, rgb); probeSH[0].w = intensity, 0 = none
 };
 
 const float PI = 3.14159265;
@@ -289,8 +290,18 @@ vec3 lightAt(int i, vec3 N, bool back, out vec3 L) {
     }
     return li.color.rgb * atten;
 }
-// diffuse environment light / pi around N: the draw's reflection probes, else the sky
+// irradiance / pi of the light probe (three.js shGetIrradianceAt)
+vec3 lightProbeIrradiance(vec3 n) {
+    vec3 r = probeSH[0].rgb * 0.886227;
+    r += (probeSH[1].rgb * n.y + probeSH[2].rgb * n.z + probeSH[3].rgb * n.x) * (2.0 * 0.511664);
+    r += (probeSH[4].rgb * (n.x * n.y) + probeSH[5].rgb * (n.y * n.z) + probeSH[7].rgb * (n.x * n.z)) * (2.0 * 0.429043);
+    r += probeSH[6].rgb * (0.743125 * n.z * n.z - 0.247708);
+    r += probeSH[8].rgb * (0.429043 * (n.x * n.x - n.y * n.y));
+    return max(r, vec3(0.0)) * (probeSH[0].w / PI);
+}
+// diffuse environment light / pi around N: the draw's light probe, else its reflection probes, else the sky
 vec3 indirectDiffuse(vec3 N) {
+    if (probeSH[0].w > 0.0) return lightProbeIrradiance(N);
     if (probe.x < 0.0) return skyIrradiance(N);
     int i = int(probe.x);
     vec3 irr = probeLevel(probeTex1, probePos[i].w, panoUv(N), PROBE_LEVELS - 1.0) * probeMax[i].w;

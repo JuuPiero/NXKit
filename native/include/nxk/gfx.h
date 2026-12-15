@@ -61,6 +61,8 @@ size_t textureBytes();
 // so far, else the last frame presented) as RGBA8 into `out` (w * h * 4 bytes; half floats are encoded to sRGB). Waits
 // for the GPU. False for cube / depth textures or a rectangle outside the image
 bool readTexture(TextureId t, int x, int y, int w, int h, void* out);
+// the same as 4 floats per pixel: the stored values (RGBA16F: linear light; RGBA8: 0..1)
+bool readTextureFloat(TextureId t, int x, int y, int w, int h, float* out);
 // the whole image of `from` (0 = the screen) into the render texture `to` (same size and format), inside a frame
 bool copyTexture(TextureId from, TextureId to);
 bool isHalfTexture(TextureId t);  // RGBA16F: linear colors

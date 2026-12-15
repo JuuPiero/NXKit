@@ -36,7 +36,9 @@ native/include/nxk/   header C++
                của uam, ghép từ phần trên `void main` của mesh_vsh.glsl / mesh_fsh.glsl — có `shade` = ánh sáng của
                kit và `finish` = fog + output transform; block riêng binding 2, tối đa 8 texture từ binding 4,
                Draw3D::shader / shaderData / shaderTextures); instancing (uploadInstances: ma trận + màu mỗi instance
-               vào ring của frame, một id dùng chung cho drawMeshInstanced và drawShadowCasterInstanced); cỏ terrain
+               vào ring của frame, một id dùng chung cho drawMeshInstanced và drawShadowCasterInstanced; createInstances /
+               destroyInstances = bản tĩnh sống nhiều frame, cùng kiểu id); light probe (Draw3D::lightProbe = 27 hệ số SH
+               bậc 2, thay ánh sáng môi trường khuếch tán); readTextureFloat (đọc ngược render target HDR); cỏ terrain
                (createGrass: buffer instance tĩnh — gốc, kích thước, góc, pha, pháp tuyến mặt đất, màu sRGB —, drawGrass
                với grass_vsh.glsl: gió, thu nhỏ dần trước khoảng cách detail, hai quad chéo hoặc billboard; mesh_fsh
                không lật pháp tuyến mặt sau và giảm specular cho cỏ; destroyGrass giải phóng sau khi frame dùng nó xong);

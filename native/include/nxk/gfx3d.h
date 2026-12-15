@@ -219,6 +219,10 @@ struct Draw3D {
     // ambient light (not a lightmap's); blended with probe2 (-1 = the sky) by 1 - probeWeight
     int8_t probe = -1, probe2 = -1;
     float probeWeight = 1;
+    // light probe: the ambient light (irradiance) around the draw as 9 RGB spherical harmonics (L2; three.js order), 27
+    // floats read during the call; replaces the diffuse part of the sky / reflection probes, not of a lightmap
+    const float* lightProbe = nullptr;
+    float lightProbeIntensity = 1;
     Blend blend = Blend::None;   // None = opaque; Normal / Add / Multiply...: color x alpha blended
     Cull cull = Cull::Back;
     bool depthWrite = true;
@@ -449,6 +453,11 @@ void orthographic(float halfWidth, float halfHeight, float zNear, float zFar, fl
 // and the cameras share one upload); 0 = nothing uploaded (count 0, or the ring is full: Config::instanceBytes)
 using InstancesId = uint32_t;
 InstancesId uploadInstances(const float* matrices, const float* colors, uint32_t count);
+
+// the same kept until destroyInstances (objects that don't move: no copy per frame); usable by every instanced draw.
+// Destroying is safe at any time: the memory is freed once the GPU is done with it
+InstancesId createInstances(const float* matrices, const float* colors, uint32_t count);
+void destroyInstances(InstancesId instances);
 
 // ---- terrain grass: blades scattered once into a static instance buffer, drawn with wind (grass_vsh.glsl)
 
