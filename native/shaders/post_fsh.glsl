@@ -8,7 +8,9 @@
 // volumetric fog: 8 = march (half resolution), 9 = temporal (secondTex = history), 10 = composite (blended into the HDR
 // image: rgb = in-scattered light, a = transmittance); passes reading the depth (PostPasses3D): 11 = SSAO, 12 = AO
 // multiplied into the image, 13-15 = Gaussian depth of field (prefilter, blur, composite), 16-18 = Bokeh, 19 = camera
-// motion blur, 20 = Panini projection.
+// motion blur, 20 = Panini projection; reflection probe maps (gfx3d.h createProbeMap, viewport = one level's rect of
+// the atlas): 21 = a cube face (srcTex) into the panorama, 22 = blurred level probeInfo.x from the level above,
+// 23 = irradiance / pi of the last level.
 
 layout (location = 0) in vec2 vUv;
 layout (location = 0) out vec4 outColor;
@@ -56,6 +58,7 @@ layout (std140, binding = 0) uniform Post {
     vec4 bokeh;          // blades, rotation, curvature
     vec4 motion;         // intensity, clamp, samples
     vec4 panini;         // view extents, distance, crop scale
+    vec4 probeInfo;      // probe passes: target level
 };
 
 // clip y up = texture row 0 (render targets): uv (0, 0) = top left
@@ -205,6 +208,63 @@ vec2 paniniGeneric(vec2 viewPos, float d) {
     vec2 cylPos = viewPos * (cylDist / viewDist);
     return cylPos / (cylDist - d);
 }
+// ---- reflection probe maps: level k of an atlas of width W = rect (0, W (1 - 2^-k), W / 2^k, W / 2^(k + 1))
+const float PROBE_PI = 3.14159265;
+// panorama uv (row 0 = up) -> direction (inverse of mesh_fsh panoUv)
+vec3 probePanoDir(vec2 uv) {
+    float th = uv.y * PROBE_PI, ph = (uv.x - 0.5) * 2.0 * PROBE_PI;
+    return vec3(sin(th) * sin(ph), cos(th), -sin(th) * cos(ph));
+}
+// bilinear read of level k at panorama uv (v clamped inside the level's rect, u wraps)
+vec3 probeLevel(sampler2D t, vec2 uv, float k) {
+    float W = float(textureSize(t, 0).x);
+    float w = W / exp2(k), h = w * 0.5, y0 = W - 2.0 * h;
+    float x = fract(uv.x) * w, y = (clamp(uv.y * h, 0.5, h - 0.5) + y0) / W;
+    if (x >= 0.5 && x <= w - 0.5) return textureLod(t, vec2(x / W, y), 0.0).rgb;
+    // across the seam (u = 0 / 1): the last column blended into the first
+    float f = x < 0.5 ? x + 0.5 : x - (w - 0.5);
+    return mix(textureLod(t, vec2((w - 0.5) / W, y), 0.0).rgb, textureLod(t, vec2(0.5 / W, y), 0.0).rgb, f);
+}
+vec4 probePass(int mode) {
+    if (mode == 21) {
+        // viewProj = the face's projection x rotation: the panorama texels the face covers
+        vec4 c = viewProj * vec4(probePanoDir(vUv), 0.0);
+        if (c.w <= 1e-6) discard;
+        vec2 ndc = c.xy / c.w;
+        if (abs(ndc.x) > 1.001 || abs(ndc.y) > 1.001) discard;
+        return vec4(textureLod(srcTex, vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5), 0.0).rgb, 1.0);
+    }
+    float k = probeInfo.x;
+    float W = float(textureSize(srcTex, 0).x);
+    if (mode == 22) {
+        // 3 x 3 tent of the level above at its texel spacing (wider across u near the poles)
+        float sw = W / exp2(k - 1.0), sh = sw * 0.5;
+        float s = max(sin(vUv.y * PROBE_PI), 0.15);
+        vec2 st = vec2(min(1.0 / (sw * s), 0.25), 1.0 / sh);
+        vec3 sum = vec3(0.0);
+        for (int j = -1; j <= 1; j++)
+            for (int i = -1; i <= 1; i++) {
+                float wt = (2.0 - abs(float(i))) * (2.0 - abs(float(j)));
+                sum += probeLevel(srcTex, vUv + vec2(float(i), float(j)) * st, k - 1.0) * wt;
+            }
+        return vec4(sum / 16.0, 1.0);
+    }
+    // 23: E / pi = sum of L cos(theta_n) dw / pi over the texels of level k - 2 (dw = 2 pi / w x pi / h x sin theta);
+    // float arithmetic only: Eden's shader recompiler has no IMAD (integer multiply-add)
+    vec3 n = probePanoDir(vUv);
+    float w = W / exp2(k - 2.0), h = w * 0.5, y0 = W - 2.0 * h;
+    vec3 sum = vec3(0.0);
+    for (float j = 0.5; j < h; j += 1.0) {
+        float th = j / h * PROBE_PI;
+        for (float i = 0.5; i < w; i += 1.0) {
+            vec3 d = probePanoDir(vec2(i / w, j / h));
+            float c = dot(n, d);
+            if (c > 0.0) sum += textureLod(srcTex, vec2(i, y0 + j) / W, 0.0).rgb * (c * sin(th));
+        }
+    }
+    return vec4(sum * (2.0 * PROBE_PI / (w * h)), 1.0);
+}
+
 vec4 depthPass(int mode) {
     vec2 uv = vUv;
     if (mode == 11) {
@@ -379,6 +439,8 @@ void main() {
             if (pc.w <= 0.0 || puv.x < 0.0 || puv.y < 0.0 || puv.x > 1.0 || puv.y > 1.0) outColor = cur;
             else outColor = mix(cur, clamp(texture(secondTex, puv), lo, hi), 0.9);
         }
+    } else if (mode >= 21) {
+        outColor = probePass(mode);
     } else if (mode >= 11) {
         outColor = depthPass(mode);
     } else if (mode == 10) {

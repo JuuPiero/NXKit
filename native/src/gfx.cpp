@@ -170,10 +170,13 @@ struct GrassBuf {
 std::vector<GrassBuf> g_grass;  // index = id - 1
 std::vector<DkMemBlock> g_grassRetired[kFrames];  // destroyGrass: freed once the frame that may read them has finished
 const Grass3D* g_grassParams = nullptr;  // drawGrass: read by prepareDraw (pipe 3)
-constexpr uint32_t kFrameUboSize = 4096;  // mesh_fsh.glsl Frame (3184 bytes)
-constexpr uint32_t kDrawUboSize = 256;    // Draw (256 bytes: grass_vsh declares it all)
+// reflection probe maps of the current view (begin3D: View3D::probes), bound per draw by prepareDraw
+TextureId g_probeMaps[kMaxProbes3D] = {};
+int g_probeCount = 0;
+constexpr uint32_t kFrameUboSize = 4096;  // mesh_fsh.glsl Frame (3568 bytes)
+constexpr uint32_t kDrawUboSize = 512;    // Draw (272 bytes; uniform buffers are 256-byte aligned)
 constexpr uint32_t kShadowUboSize = 256;  // shadow_vsh.glsl Shadow (128 bytes)
-constexpr uint32_t kPostUboSize = 768;    // post_fsh.glsl Post (720 bytes)
+constexpr uint32_t kPostUboSize = 768;    // post_fsh.glsl Post (736 bytes)
 DkMemBlock g_ubo3dMem = nullptr;          // Frame, Draw, Shadow, Post
 // app mesh programs (createMeshShader): their block (binding 2 of both stages, pushed per draw)
 struct MeshShader {
@@ -1022,6 +1025,7 @@ struct FrameUbo {
     float view[16], projection[16];
     float localShadowInfo[4];
     float tileMatrix[kMaxShadowTiles3D][16], tileRect[kMaxShadowTiles3D][4], tileParams[kMaxShadowTiles3D][4];
+    float probeMin[kMaxProbes3D][4], probeMax[kMaxProbes3D][4], probePos[kMaxProbes3D][4];
 };
 static_assert(sizeof(FrameUbo) <= kFrameUboSize, "Frame UBO");
 struct DrawUbo {
@@ -1032,6 +1036,7 @@ struct DrawUbo {
     float maps2[4];  // occlusion strength, occlusion channel (0 R, 1 G), occlusion map bound
     // grass_vsh (drawGrass): wind / tint; meshes: aux0 = the lightmap's uv1 transform (maps2[3] = lightmap bound)
     float aux0[4], aux1[4];
+    float probe[4];  // reflection probes: first, second (-1 = the sky), weight of the first (x < 0 = none)
 };
 struct PostUbo {
     float texel[4], bloomParams[4], bloomTint[4];
@@ -1061,6 +1066,7 @@ struct PostUbo {
     float bokeh[4];           // blades, rotation (rad), curvature
     float motion[4];          // intensity, clamp, samples
     float panini[4];          // view extents, distance, crop scale
+    float probeInfo[4];       // probe passes: target level
 };
 static_assert(sizeof(PostUbo) <= kPostUboSize, "Post UBO");
 static_assert(sizeof(DrawUbo) <= kDrawUboSize, "Draw UBO");
@@ -1274,6 +1280,15 @@ void begin3D(const View3D& v) {
         const int faces = l.type == LightType::Point ? 6 : l.type == LightType::Spot ? 1 : 0;
         if (faces && l.shadowTile >= 0 && l.shadowTile + faces <= tiles) u.lights[i][14] = (float)l.shadowTile;
     }
+    // reflection probes (a draw naming a missing one falls back to the sky)
+    g_probeCount = v.probeCount < 0 ? 0 : v.probeCount > kMaxProbes3D ? kMaxProbes3D : v.probeCount;
+    for (int i = 0; i < g_probeCount; i++) {
+        const Probe3D& p = v.probes[i];
+        g_probeMaps[i] = p.map && p.map <= g_tex.size() && g_tex[p.map - 1].used ? p.map : 0;
+        set3(u.probeMin[i], p.boxMin, p.boxProjection ? 1.0f : 0.0f);
+        set3(u.probeMax[i], p.boxMax, p.intensity);
+        set3(u.probePos[i], p.position, g_probeMaps[i] ? (float)g_tex[p.map - 1].w : 0.0f);
+    }
     const Shadow3D& sh = v.shadow;
     const bool shadow = sh.map && sh.map <= g_tex.size() && g_tex[sh.map - 1].used && g_tex[sh.map - 1].depth && sh.light >= 0 && sh.light < n;
     u.shadowParams[0] = shadow ? (float)sh.light : -1.0f;
@@ -1376,6 +1391,12 @@ static void prepareDraw(const Draw3D& d, int pipe) {
         u.maps2[3] = 1;
         memcpy(u.aux0, d.lightMapTransform, sizeof u.aux0);
     }
+    const auto probeOk = [](int i) { return i >= 0 && i < g_probeCount && g_probeMaps[i] != 0; };
+    const bool probe1 = probeOk(d.probe), probe2 = probe1 && d.probeWeight < 0.999f && probeOk(d.probe2);
+    u.probe[0] = probe1 ? (float)d.probe : -1.0f;
+    u.probe[1] = probe2 ? (float)d.probe2 : -1.0f;
+    u.probe[2] = !probe1 ? 1.0f : d.probeWeight < 0 ? 0.0f : d.probeWeight > 1 ? 1.0f : d.probeWeight;
+    u.probe[3] = 0;
 
     // mirrored transforms turn the winding around
     Cull cull = d.cull;
@@ -1431,6 +1452,8 @@ static void prepareDraw(const Draw3D& d, int pipe) {
         if (d.emissionMap) bindTex3D(7, d.emissionMap);
     }
     if (!program && !pipe && d.lightMap) bindTex3D(13, d.lightMap);
+    if (probe1) bindTex3D(14, g_probeMaps[d.probe]);
+    if (probe2) bindTex3D(15, g_probeMaps[d.probe2]);
     if (s.pipe != pipe || s.program != program) {
         bindMeshShaders(pipe, program);
         s.pipe = pipe;
@@ -2154,6 +2177,106 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
     bindStencil();
     g_boundValid = false;
     g_fragMode = g_fragCutoff = -1;
+}
+
+// ---------------------------------------------------------------- reflection probe maps
+
+namespace {
+
+// the fixed state of post passes outside postProcess (probe maps): post shaders, no vertices / depth / blending
+void beginProbePasses() {
+    if (g_in3D) end3D();
+    flush();
+    DkShader const* shaders[] = {&g_postVsh, &g_postFsh};
+    dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
+    dkCmdBufBindVtxAttribState(g_cmd, nullptr, 0);
+    DkRasterizerState rs;
+    dkRasterizerStateDefaults(&rs);
+    rs.cullMode = DkFace_None;
+    dkCmdBufBindRasterizerState(g_cmd, &rs);
+    DkDepthStencilState dss;
+    dkDepthStencilStateDefaults(&dss);
+    dss.depthTestEnable = 0;
+    dss.depthWriteEnable = 0;
+    dss.stencilTestEnable = 0;
+    dkCmdBufBindDepthStencilState(g_cmd, &dss);
+    g_stencil = StencilMode::Off;
+    bindBlend(Blend::None, 0xF);
+    DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize + kDrawUboSize + kShadowUboSize;
+    dkCmdBufBindUniformBuffer(g_cmd, DkStage_Fragment, 0, ubo, kPostUboSize);
+}
+void endProbePasses() {
+    bind2D();
+    bindStencil();
+    g_boundValid = false;
+    g_fragMode = g_fragCutoff = -1;
+}
+// one pass into level k's rect of the probe map
+void probePass(TextureId probe, int level, TextureId src, PostUbo& u, float mode) {
+    const int W = g_tex[probe - 1].w;
+    const int w = W >> level, h = w / 2, y = W - 2 * h;
+    bindPostTarget(probe, W, W, false);
+    DkViewport vp = {0.0f, (float)y, (float)w, (float)h, 0.0f, 1.0f};
+    dkCmdBufSetViewports(g_cmd, 0, &vp, 1);
+    DkScissor sc = {0, (uint32_t)y, (uint32_t)w, (uint32_t)h};
+    dkCmdBufSetScissors(g_cmd, 0, &sc, 1);
+    u.texel[2] = mode;
+    u.probeInfo[0] = (float)level;
+    dkCmdBufPushConstants(g_cmd, dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize + kDrawUboSize + kShadowUboSize, kPostUboSize, 0, sizeof u, &u);
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 0, dkMakeTextureHandle(src, samplerIndex(Filter::Linear, Wrap::Clamp)));
+    dkCmdBufDraw(g_cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+    g_stats.drawCalls++;
+}
+bool probeMapOk(TextureId t) { return t && t <= g_tex.size() && g_tex[t - 1].used && g_tex[t - 1].render && g_tex[t - 1].w >= 64; }
+
+// forward / up of the cube faces +X -X +Y -Y +Z -Z
+const float kFaceAxes[6][2][3] = {
+    {{1, 0, 0}, {0, 1, 0}}, {{-1, 0, 0}, {0, 1, 0}}, {{0, 1, 0}, {0, 0, 1}},
+    {{0, -1, 0}, {0, 0, -1}}, {{0, 0, 1}, {0, 1, 0}}, {{0, 0, -1}, {0, 1, 0}},
+};
+
+}  // namespace
+
+TextureId createProbeMap(int size) {
+    int s = size < 64 ? 64 : size > 512 ? 512 : size;
+    s &= ~31;  // kProbeLevels3D levels halving down to 2 rows
+    return makeRenderTexture(2 * s, 2 * s, Filter::Linear, Format::RGBA16F, false);
+}
+
+void probeFaceView(int face, const float position[3], float view[16]) {
+    const float* f = kFaceAxes[face < 0 ? 0 : face > 5 ? 5 : face][0];
+    const float* up = kFaceAxes[face < 0 ? 0 : face > 5 ? 5 : face][1];
+    const float r[3] = {f[1] * up[2] - f[2] * up[1], f[2] * up[0] - f[0] * up[2], f[0] * up[1] - f[1] * up[0]};
+    // rows: right, up, -forward (views look along -z)
+    for (int c = 0; c < 3; c++) view[c * 4] = r[c], view[c * 4 + 1] = up[c], view[c * 4 + 2] = -f[c], view[c * 4 + 3] = 0;
+    view[12] = -(r[0] * position[0] + r[1] * position[1] + r[2] * position[2]);
+    view[13] = -(up[0] * position[0] + up[1] * position[1] + up[2] * position[2]);
+    view[14] = f[0] * position[0] + f[1] * position[1] + f[2] * position[2];
+    view[15] = 1;
+}
+
+void probeStoreFace(TextureId probe, int face, TextureId faceTexture) {
+    if (!g_inFrame || g_inShadow || !probeMapOk(probe) || !faceTexture || faceTexture > g_tex.size() || !g_tex[faceTexture - 1].used) return;
+    beginProbePasses();
+    PostUbo u;
+    memset(&u, 0, sizeof u);
+    const float origin[3] = {0, 0, 0};
+    float view[16], proj[16];
+    probeFaceView(face, origin, view);
+    perspective(1.5707963f, 1, 0.1f, 100, proj);
+    mul4(proj, view, u.viewProj);
+    probePass(probe, 0, faceTexture, u, 21);
+    endProbePasses();
+}
+
+void probeFilter(TextureId probe) {
+    if (!g_inFrame || g_inShadow || !probeMapOk(probe)) return;
+    beginProbePasses();
+    PostUbo u;
+    memset(&u, 0, sizeof u);
+    for (int k = 1; k < kProbeLevels3D - 1; k++) probePass(probe, k, probe, u, 22);
+    probePass(probe, kProbeLevels3D - 1, probe, u, 23);
+    endProbePasses();
 }
 
 }  // namespace gfx

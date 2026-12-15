@@ -1,17 +1,16 @@
 #version 460
 // NXKit 3D meshes: world position, normal and uv for mesh_fsh (gfx3d.h). App programs (createMeshShader) are composed
-// from this file: everything above `void main` + their own code and main.
+// from this file: everything above the built-in material section (`void main` and the lightmap varyings) + their own
+// code and main (their varyings start at location 4).
 
 layout (location = 0) in vec3 inPos;
 layout (location = 1) in vec3 inNormal;
 layout (location = 2) in vec2 inUv;
-layout (location = 3) in vec2 inUv1;  // lightmap uv (meshes created with uv1)
 
 layout (location = 0) out vec3 vWorld;
 layout (location = 1) out vec3 vNormal;
 layout (location = 2) out vec2 vUv;
 layout (location = 3) out vec4 vColor;  // meshc_vsh: the vertex color
-layout (location = 4) out vec2 vUv1;    // lightmap uv (Draw.maps2.w = 1)
 
 struct Light {
     vec4 position;   // xyz, w = type (0 directional, 1 point, 2 spot)
@@ -53,6 +52,10 @@ layout (std140, binding = 1) uniform Draw {
     vec4 maps2;         // w = 1 lightmap
     vec4 aux0;          // lightmap: uv1 * xy + zw
 };
+
+// ---- built-in material (app programs are composed from the text above this line: location 4 is theirs)
+layout (location = 3) in vec2 inUv1;  // lightmap uv (meshes created with uv1)
+layout (location = 4) out vec2 vUv1;  // lightmap uv (Draw.maps2.w = 1)
 
 void main() {
     vec4 w = model * vec4(inPos, 1.0);

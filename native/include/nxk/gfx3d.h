@@ -85,6 +85,22 @@ struct ShadowTile3D {
 };
 constexpr int kMaxShadowTiles3D = 16;
 
+// ---- reflection probes: environments captured at a point. A probe map (createProbeMap) is one RGBA16F atlas: the
+// equirectangular panorama (2 size x size, View3D::environment's layout: row 0 = up) and below it kProbeLevels3D - 1
+// copies at half the size each, blurred for rough surfaces; the last level holds the irradiance / pi (what multiplies
+// the albedo). Capture: for each face, render the scene from probeFaceView into an RGBA16F render texture of size x
+// size with View3D::hdr (linear), then probeStoreFace; after the 6 faces, probeFilter. Both run between targets
+// (call beginTarget afterwards). Views list their probes (View3D::probes), draws pick up to two (Draw3D::probe)
+constexpr int kMaxProbes3D = 8;
+constexpr int kProbeLevels3D = 6;
+struct Probe3D {
+    TextureId map = 0;  // createProbeMap
+    float boxMin[3] = {0, 0, 0}, boxMax[3] = {0, 0, 0};  // the box of influence (world)
+    float position[3] = {0, 0, 0};                      // where it was captured
+    bool boxProjection = false;  // reflections found on the box walls (rooms) instead of infinitely far
+    float intensity = 1;
+};
+
 // how the final linear color becomes display values
 struct OutputTransform {
     TextureId curve = 0;           // 256 x 1 texture: x = linear value 0..1 -> display value per channel (0: sRGB encoding)
@@ -135,6 +151,9 @@ struct View3D {
     ShadowTile3D localShadowTiles[kMaxShadowTiles3D];
     int lightCount = 0;
     Light3D lights[kMaxLights3D];
+    // reflection probes the draws may name (Draw3D::probe)
+    int probeCount = 0;
+    Probe3D probes[kMaxProbes3D];
 };
 
 enum class Cull : uint8_t { Back, Front, None };
@@ -179,6 +198,10 @@ struct Draw3D {
     // (a = the range, rgb with a square-root curve); sampled at uv1 * xy + zw (v 0 = the image's first row)
     TextureId lightMap = 0;
     float lightMapTransform[4] = {1, 1, 0, 0};
+    // reflection probe (View3D::probes index, -1 = the sky): replaces the environment of the reflections and the
+    // ambient light (not a lightmap's); blended with probe2 (-1 = the sky) by 1 - probeWeight
+    int8_t probe = -1, probe2 = -1;
+    float probeWeight = 1;
     Blend blend = Blend::None;   // None = opaque; Normal / Add / Multiply...: color x alpha blended
     Cull cull = Cull::Back;
     bool depthWrite = true;
@@ -301,6 +324,15 @@ struct PostPasses3D {
 void postProcess(TextureId hdr, const OutputTransform& output, const Bloom3D& bloom, bool fxaa = false,
                  const Exposure3D* exposure = nullptr, const View3D* view = nullptr, const VolumetricFog3D* fog = nullptr,
                  const PostPasses3D* passes = nullptr);
+
+// reflection probe maps (see kMaxProbes3D): size = the faces' size (clamped to 64..512); 0 on failure
+TextureId createProbeMap(int size);
+// face 0..5 = +X -X +Y -Y +Z -Z seen from position (rendered with perspective(pi / 2, 1, near, far))
+void probeFaceView(int face, const float position[3], float view[16]);
+// stores a face rendered into `faceTexture` (RGBA16F, linear) into the probe's panorama
+void probeStoreFace(TextureId probe, int face, TextureId faceTexture);
+// the blurred levels and the irradiance level, once the 6 faces are stored
+void probeFilter(TextureId probe);
 
 // projection matrices for clip z in [0, 1] (fovY in radians)
 void perspective(float fovY, float aspect, float zNear, float zFar, float out[16]);

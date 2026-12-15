@@ -39,6 +39,10 @@ Nintendo Switch homebrew kit (libnx + deko3d) shared by TypeScript engines' Swit
 - audio.cpp: the mixing callback runs on the audio thread (prio 0x2B, any core): it must not call `platform::log`
   (not thread-safe) and must lock what the game thread changes.
 - In-guest read-back (`requestScreenshot`: dkCmdBufCopyImageToBuffer) works in Eden.
+- Eden's shader recompiler has no IMAD (reg): a shader multiplying two integer variables (`w * h`, often from
+  loops) fails to build its pipeline (eden_log.txt "Instruction IMAD (reg) is not implemented") and draws nothing —
+  every pass of that program (post_fsh: the whole composite) goes black. Use float arithmetic in kit shaders. Also
+  `textureSize` of the mesh_fsh probe samplers (bindings 14 / 15) returned 0 there: sizes come through the UBO.
 - tools/native.ts is bundled by engines: pass `kitRoot` to `buildNro` / `nxkitPaths` (import.meta.url is then the
   bundle's). Dependency files (.d) have Windows drive colons: the target ends at ": ".
 - gfx3d (3D layer): front faces are counter-clockwise in object space with `DkFrontFace_CCW` even though the device

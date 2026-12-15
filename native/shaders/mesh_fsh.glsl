@@ -16,6 +16,8 @@ layout (binding = 1) uniform sampler2D envTex;
 layout (binding = 2) uniform sampler2D curveTex;
 layout (binding = 3) uniform sampler2DShadow shadowTex;
 layout (binding = 12) uniform sampler2DShadow localShadowTex;  // point / spot shadow atlas (after app textures 4..11)
+layout (binding = 14) uniform sampler2D probeTex1;  // reflection probe maps of the draw (Draw probe.x / .y)
+layout (binding = 15) uniform sampler2D probeTex2;
 
 struct Light {
     vec4 position;
@@ -48,6 +50,9 @@ layout (std140, binding = 0) uniform Frame {
     mat4 tileMatrix[16];  // world -> clip of each atlas tile
     vec4 tileRect[16];    // atlas uv rect: x, y, width, height
     vec4 tileParams[16];  // strength, normal bias, depth bias (towards the light), soft
+    vec4 probeMin[8];     // reflection probes: box min, w = box projection
+    vec4 probeMax[8];     // box max, w = intensity
+    vec4 probePos[8];     // capture position, w = atlas width (textureSize of these samplers reads 0 in Eden)
 };
 layout (std140, binding = 1) uniform Draw {
     mat4 model;
@@ -59,6 +64,8 @@ layout (std140, binding = 1) uniform Draw {
     vec4 extra;         // x = receives shadows, y = 1 no back-face normal flip, z = specular reduction (grass: 0.85)
     vec4 maps;          // normal scale, normal map, metallic map (1 glTF, 2 Unity), emission map
     vec4 maps2;         // occlusion strength, occlusion channel (1 = G), occlusion map
+    vec4 aux0, aux1;    // (vertex stages: lightmap uv1 transform, grass wind)
+    vec4 probe;         // reflection probes: first, second (-1 = the sky), weight of the first (x < 0 = none)
 };
 
 const float PI = 3.14159265;
@@ -76,6 +83,36 @@ vec3 environment(vec3 d, float rough) {
     if (ambientGround.w < 0.5) return amb;
     vec3 e = toLinear(texture(envTex, panoUv(d)).rgb) * ambientSky.w;
     return mix(e, amb, clamp(rough * 1.2, 0.0, 1.0));
+}
+
+// reflection probe maps (gfx3d.h createProbeMap): level k of an atlas of width W = rect (0, W (1 - 2^-k), W / 2^k,
+// W / 2^(k + 1)); 0 = the panorama, 1..4 blurred, 5 = irradiance / pi
+const float PROBE_LEVELS = 6.0;
+vec3 probeLevel(sampler2D t, float W, vec2 uv, float k) {
+    float w = W / exp2(k), h = w * 0.5, y0 = W - 2.0 * h;
+    float x = fract(uv.x) * w, y = (clamp(uv.y * h, 0.5, h - 0.5) + y0) / W;
+    if (x >= 0.5 && x <= w - 0.5) return textureLod(t, vec2(x / W, y), 0.0).rgb;
+    // across the seam (u = 0 / 1): the last column blended into the first
+    float f = x < 0.5 ? x + 0.5 : x - (w - 0.5);
+    return mix(textureLod(t, vec2((w - 0.5) / W, y), 0.0).rgb, textureLod(t, vec2(0.5 / W, y), 0.0).rgb, f);
+}
+// radiance along d for this roughness: the level whose blur matches twice the GGX lobe (~ texel angle x 2^k), the
+// irradiance level beyond the last blurred one
+vec3 probeRadiance(sampler2D t, float W, vec3 d, float rough) {
+    vec2 uv = panoUv(d);
+    float a = rough * rough;
+    float texel = 2.0 * PI / W;
+    float lod = clamp(log2(max(4.0 * atan(0.64 * a) / texel, 1.0)), 0.0, PROBE_LEVELS - 1.0);  // (x 2: like three's PMREM)
+    float k = floor(lod), f = lod - k;
+    vec3 c = probeLevel(t, W, uv, k);
+    return f > 0.0 ? mix(c, probeLevel(t, W, uv, k + 1.0), f) : c;
+}
+// Unity's Box Projection: the reflected point on the box walls, seen from the capture position
+vec3 probeDir(int i, vec3 R) {
+    if (probeMin[i].w < 0.5) return R;
+    vec3 t = max((probeMax[i].xyz - vWorld) / R, (probeMin[i].xyz - vWorld) / R);
+    float d = min(min(t.x, t.y), t.z);
+    return normalize(vWorld + R * d - probePos[i].xyz);
 }
 
 float ggx(float NdH, float a) {
@@ -249,8 +286,31 @@ vec3 shadeAO(vec3 baseRgb, vec3 N, float metallic, float roughness, float ao) {
         direct += radiance * (diffuse / PI + F * (min(ggx(NdH, a) * visibility(NdL, NdV, a), 100.0 / PI) * (1.0 - extra.z)));
     }
     vec3 R = reflect(-V, N);
-    vec3 ambient = gLightmap.x >= 0.0 ? gLightmap * diffuse : hemisphere(N) * diffuse / PI;
-    vec3 spec = environment(R, rough) * envBRDF(f0, rough, NdV) * (1.0 - extra.z);
+    // indirect light: the sky (hemisphere + environment) or the draw's reflection probes
+    vec3 env, irr;
+    if (probe.x >= 0.0) {
+        int i = int(probe.x);
+        env = probeRadiance(probeTex1, probePos[i].w, probeDir(i, R), rough) * probeMax[i].w;
+        irr = probeLevel(probeTex1, probePos[i].w, panoUv(N), PROBE_LEVELS - 1.0) * probeMax[i].w;
+        if (probe.z < 0.999) {
+            vec3 env2, irr2;
+            if (probe.y >= 0.0) {
+                int j = int(probe.y);
+                env2 = probeRadiance(probeTex2, probePos[j].w, probeDir(j, R), rough) * probeMax[j].w;
+                irr2 = probeLevel(probeTex2, probePos[j].w, panoUv(N), PROBE_LEVELS - 1.0) * probeMax[j].w;
+            } else {
+                env2 = environment(R, rough);
+                irr2 = hemisphere(N) / PI;
+            }
+            env = mix(env2, env, probe.z);
+            irr = mix(irr2, irr, probe.z);
+        }
+    } else {
+        env = environment(R, rough);
+        irr = hemisphere(N) / PI;
+    }
+    vec3 ambient = gLightmap.x >= 0.0 ? gLightmap * diffuse : irr * diffuse;
+    vec3 spec = env * envBRDF(f0, rough, NdV) * (1.0 - extra.z);
     return direct + (ambient + spec) * ao;
 }
 // the same without occlusion. Custom mesh programs (gfx3d.h createMeshShader: everything above the built-in material
