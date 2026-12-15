@@ -212,10 +212,31 @@ struct Exposure3D {
     bool reset = false;                      // start from the target (scene change, first frame)
 };
 
+// volumetric fog: light scattered by a height fog, marched at half resolution from the camera to the depth of `hdr`
+// (its depth-stencil buffer) through the view's shadow map (light shafts), accumulated over frames (reprojected with
+// the previous frame's view-projection) and blended into `hdr` (depth-aware upsampling) before bloom and exposure.
+// Needs postProcess's `view` (the camera's View3D: matrices, shadow)
+struct VolumetricFog3D {
+    bool enabled = false;
+    float density = 1.0f / 60;      // extinction at baseHeight (1 / attenuation distance)
+    float baseHeight = 0;           // full density below
+    float heightFalloff = 6;        // the density halves every this many units above baseHeight
+    float maxDistance = 80;         // marched up to this distance
+    float anisotropy = 0.6f;        // Henyey-Greenstein g
+    float lightIntensity = 1;       // multiplier of the light's contribution
+    int steps = 32;                 // per pixel (at most 64)
+    float albedo[3] = {1, 1, 1};    // linear
+    float ambient[3] = {0.08f, 0.12f, 0.19f};  // linear light received from everywhere
+    float lightDirection[3] = {0, 1, 0};       // towards the light
+    float lightColor[3] = {0, 0, 0};           // linear color x intensity
+    bool shadowed = false;          // the light is View3D::shadow's (the map darkens it)
+    bool temporal = true;           // blend with the previous frames
+};
+
 // `hdr`: RGBA16F render texture of linear color; draws every pixel of the current target. `fxaa`: the result goes
 // through an LDR texture and FXAA (edge smoothing) on its way to the target
 void postProcess(TextureId hdr, const OutputTransform& output, const Bloom3D& bloom, bool fxaa = false,
-                 const Exposure3D* exposure = nullptr);
+                 const Exposure3D* exposure = nullptr, const View3D* view = nullptr, const VolumetricFog3D* fog = nullptr);
 
 // projection matrices for clip z in [0, 1] (fovY in radians)
 void perspective(float fovY, float aspect, float zNear, float zFar, float out[16]);

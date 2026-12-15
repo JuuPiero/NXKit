@@ -3,7 +3,9 @@
 // mode 0 = prefilter (4 bilinear taps = a 4 x 4 box, clamp, soft-knee threshold), 1 = downsample (dual Kawase),
 // 2 = upsample (9-tap tent of the lower level mixed with this level by scatter), 3 = composite (hdr + bloom,
 // then the output transform like mesh_fsh), 4 = FXAA (an LDR image into the target); automatic exposure:
-// 5 = log luminance (64 x 64, center weighted), 6 = 4 x 4 average, 7 = adaptation (1 x 1, secondTex = last frame's).
+// 5 = log luminance (64 x 64, center weighted), 6 = 4 x 4 average, 7 = adaptation (1 x 1, secondTex = last frame's);
+// volumetric fog: 8 = march (half resolution), 9 = temporal (secondTex = history), 10 = composite (blended into the HDR
+// image: rgb = in-scattered light, a = transmittance).
 
 layout (location = 0) in vec2 vUv;
 layout (location = 0) out vec4 outColor;
@@ -12,6 +14,8 @@ layout (binding = 0) uniform sampler2D srcTex;
 layout (binding = 1) uniform sampler2D secondTex;
 layout (binding = 2) uniform sampler2D curveTex;
 layout (binding = 3) uniform sampler2D exposureTex;  // 1 x 1: adapted exposure in stops (red)
+layout (binding = 4) uniform sampler2D depthTex;     // fog: the HDR image's depth (clip z 0..1)
+layout (binding = 5) uniform sampler2DShadow shadowTex;  // fog: the main light's shadow map
 
 layout (std140, binding = 0) uniform Post {
     vec4 texel;         // 1 / source size xy, z = mode
@@ -24,7 +28,33 @@ layout (std140, binding = 0) uniform Post {
     vec4 exposureParams; // adapt: key log2, compensation, min, max | luminance: center weight, aspect
     vec4 exposureAdapt;  // dt, speed dark -> light, light -> dark, history valid
     vec4 exposureOn;     // x = 1: the image is multiplied by exp2(exposure)
+    mat4 invViewProj;    // fog: clip -> world
+    mat4 shadowMatrix;   // fog: world -> the shadow map's clip space
+    mat4 prevViewProj;   // fog: last frame's world -> clip
+    vec4 fogParams;      // density, base height, ln 2 / falloff, max distance
+    vec4 fogParams2;     // anisotropy, light intensity, steps, frame
+    vec4 fogAlbedo;      // w = shadow strength
+    vec4 fogAmbient;     // w = 1 shadow map
+    vec4 fogLight;       // towards the light, w = shadow depth bias
+    vec4 fogLightColor;  // w = history valid
+    vec4 fogTexel;       // 1 / size, size of the fog image
+    vec4 zParams;        // projection [10], [14], 1 = orthographic
 };
+
+// clip y up = texture row 0 (render targets): uv (0, 0) = top left
+vec3 worldAt(vec2 uv, float z) {
+    vec4 p = invViewProj * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, z, 1.0);
+    return p.xyz / p.w;
+}
+float eyeDepth(float d) { return zParams.z > 0.5 ? (zParams.y - d) / zParams.x : zParams.y / (d + zParams.x); }
+float fogShadow(vec3 P) {
+    if (fogAmbient.w < 0.5) return 1.0;
+    vec4 s = shadowMatrix * vec4(P, 1.0);
+    vec3 c = s.xyz / s.w;
+    if (c.z <= 0.0 || c.z >= 1.0 || abs(c.x) >= 1.0 || abs(c.y) >= 1.0) return 1.0;
+    return mix(1.0, texture(shadowTex, vec3(c.x * 0.5 + 0.5, 0.5 - 0.5 * c.y, c.z - fogLight.w)), fogAlbedo.w);
+}
+float fogIgn(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
 
 float exposureScale() { return exposureOn.x > 0.5 ? exp2(texture(exposureTex, vec2(0.5)).r) : 1.0; }
 
@@ -106,6 +136,67 @@ void main() {
             e = prev + (target - prev) * (1.0 - exp(-exposureAdapt.x * speed));
         }
         outColor = vec4(e, 0.0, 0.0, 1.0);
+    } else if (mode == 8) {
+        float d = min(texture(depthTex, vUv).r, 0.9999999);
+        vec3 A = worldAt(vUv, 0.0);
+        vec3 ray = worldAt(vUv, d) - A;
+        float total = length(ray);
+        vec3 dir = ray / max(total, 1e-5);
+        float len = min(total, fogParams.w);
+        float n = fogParams2.z;
+        float dt = len / n;
+        float j = fract(fogIgn(gl_FragCoord.xy) + fogParams2.w * 0.618034);
+        float g = fogParams2.x, cosT = dot(dir, fogLight.xyz);
+        float phase = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * cosT, 1e-4), 1.5);
+        vec3 sun = fogLightColor.rgb * phase * fogParams2.y;
+        vec3 acc = vec3(0.0);
+        float T = 1.0;
+        for (int i = 0; i < 64; i++) {
+            if (float(i) >= n) break;
+            vec3 P = A + dir * ((float(i) + j) * dt);
+            float sigma = fogParams.x * exp(-max(P.y - fogParams.y, 0.0) * fogParams.z);
+            if (sigma < 1e-7) continue;
+            vec3 L = (sun * fogShadow(P) + fogAmbient.rgb) * fogAlbedo.rgb;
+            float e = exp(-sigma * dt);
+            acc += T * L * (1.0 - e);
+            T *= e;
+            if (T < 0.003) break;
+        }
+        outColor = vec4(acc, T);
+    } else if (mode == 9) {
+        vec4 cur = texture(srcTex, vUv);
+        if (fogLightColor.w < 0.5) {
+            outColor = cur;
+        } else {
+            vec4 lo = cur, hi = cur;
+            for (int y = -1; y <= 1; y++)
+                for (int x = -1; x <= 1; x++) {
+                    vec4 s = texture(srcTex, vUv + vec2(float(x), float(y)) * fogTexel.xy);
+                    lo = min(lo, s);
+                    hi = max(hi, s);
+                }
+            vec3 P = worldAt(vUv, min(texture(depthTex, vUv).r, 0.9999999));
+            vec4 pc = prevViewProj * vec4(P, 1.0);
+            vec2 puv = vec2(pc.x / pc.w * 0.5 + 0.5, 0.5 - 0.5 * pc.y / pc.w);
+            if (pc.w <= 0.0 || puv.x < 0.0 || puv.y < 0.0 || puv.x > 1.0 || puv.y > 1.0) outColor = cur;
+            else outColor = mix(cur, clamp(texture(secondTex, puv), lo, hi), 0.9);
+        }
+    } else if (mode == 10) {
+        // the full-resolution depth picks among the 4 fog texels around this pixel (bilinear x depth similarity)
+        float e0 = eyeDepth(texture(depthTex, vUv).r);
+        vec2 p = vUv * fogTexel.zw - 0.5;
+        vec2 b = floor(p), f = p - b;
+        vec4 sum = vec4(0.0);
+        float wsum = 0.0;
+        for (int y = 0; y <= 1; y++)
+            for (int x = 0; x <= 1; x++) {
+                vec2 tuv = (b + vec2(float(x), float(y)) + 0.5) * fogTexel.xy;
+                float bw = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);
+                float w = (bw + 1e-3) * exp(-abs(eyeDepth(texture(depthTex, tuv).r) - e0) / max(e0, 1e-3) * 30.0);
+                sum += texture(srcTex, tuv) * w;
+                wsum += w;
+            }
+        outColor = sum / max(wsum, 1e-5);
     } else {
         vec4 h = texture(srcTex, vUv);
         vec3 c = h.rgb * exposureScale();
