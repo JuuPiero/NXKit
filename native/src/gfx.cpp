@@ -189,6 +189,12 @@ struct BloomChain {
     TextureId down[8] = {}, up[8] = {};
 } g_bloom;
 TextureId g_fxaaRT = 0;  // postProcess with FXAA: the composite's LDR image
+// postProcess with automatic exposure: 64 / 16 / 4 / 1 luminance reduction + the adapted value ping-pong (1 x 1)
+struct ExposureChain {
+    TextureId lum[4] = {}, hist[2] = {};
+    int read = 0;
+    bool valid = false;
+} g_exposure;
 struct State3D {
     Blend blend = Blend::None;
     Cull cull = Cull::None;
@@ -955,6 +961,9 @@ struct DrawUbo {
 struct PostUbo {
     float texel[4], bloomParams[4], bloomTint[4];
     float outParams[4], colorFilter[4], vignetteColor[4], viewportInfo[4];
+    float exposureParams[4];  // key log2, compensation, min, max (adapt) | center weight, aspect (luminance)
+    float exposureAdapt[4];   // dt, speed dark -> light, light -> dark, history valid
+    float exposureOn[4];      // x = 1: multiply by exp2(exposure texture)
 };
 static_assert(sizeof(PostUbo) <= kPostUboSize, "Post UBO");
 static_assert(sizeof(DrawUbo) <= kDrawUboSize, "Draw UBO");
@@ -1608,7 +1617,7 @@ void ensureBloomChain(int w, int h) {
 
 }  // namespace
 
-void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, bool fxaa) {
+void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, bool fxaa, const Exposure3D* ex) {
     if (!g_inFrame || !hdr || hdr > g_tex.size() || !g_tex[hdr - 1].used) return;
     if (g_in3D) end3D();
     if (g_inShadow) return;
@@ -1654,8 +1663,42 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
     dkCmdBufBindUniformBuffer(g_cmd, DkStage_Fragment, 0, ubo, kPostUboSize);
     bindTex3D(2, o.curve);
 
-    TextureId bloomTex = 0;
     const Tex& h = g_tex[hdr - 1];
+    if (ex && ex->enabled) {
+        ExposureChain& E = g_exposure;
+        static const int kSizes[4] = {64, 16, 4, 1};
+        if (!E.lum[0]) {
+            for (int i = 0; i < 4; i++) E.lum[i] = makeRenderTexture(kSizes[i], kSizes[i], Filter::Linear, Format::RGBA16F, false);
+            for (int i = 0; i < 2; i++) E.hist[i] = makeRenderTexture(1, 1, Filter::Nearest, Format::RGBA16F, false);
+            E.valid = false;
+        }
+        bindTex3D(3, g_white);
+        u.exposureParams[0] = ex->centerWeighted ? 1.0f : 0.0f;
+        u.exposureParams[1] = h.h > 0 ? (float)h.w / (float)h.h : 1.0f;
+        postPass(E.lum[0], 64, 64, hdr, 0, u, 5);
+        for (int i = 1; i < 4; i++) postPass(E.lum[i], kSizes[i], kSizes[i], E.lum[i - 1], 0, u, 6);
+        const float lo = ex->limitMin < ex->limitMax ? ex->limitMin : ex->limitMax;
+        const float hi = ex->limitMin < ex->limitMax ? ex->limitMax : ex->limitMin;
+        u.exposureParams[0] = -2.4739312f;  // log2(0.18)
+        u.exposureParams[1] = ex->compensation;
+        u.exposureParams[2] = lo;
+        u.exposureParams[3] = hi;
+        u.exposureAdapt[0] = ex->deltaTime < 0 ? 0 : ex->deltaTime > 0.25f ? 0.25f : ex->deltaTime;
+        u.exposureAdapt[1] = ex->speedDarkToLight > 0.01f ? ex->speedDarkToLight : 0.01f;
+        u.exposureAdapt[2] = ex->speedLightToDark > 0.01f ? ex->speedLightToDark : 0.01f;
+        u.exposureAdapt[3] = E.valid && !ex->reset ? 1.0f : 0.0f;
+        const TextureId prev = E.hist[E.read], next = E.hist[E.read ^ 1];
+        postPass(next, 1, 1, E.lum[3], prev, u, 7);
+        E.read ^= 1;
+        E.valid = true;
+        dkCmdBufBarrier(g_cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+        dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 3, dkMakeTextureHandle(next, samplerIndex(Filter::Nearest, Wrap::Clamp)));
+        u.exposureOn[0] = 1;
+    } else {
+        bindTex3D(3, g_white);
+    }
+
+    TextureId bloomTex = 0;
     if (bloom.intensity > 0) ensureBloomChain(h.w, h.h);
     if (bloom.intensity > 0 && g_bloom.levels > 0) {
         const BloomChain& B = g_bloom;

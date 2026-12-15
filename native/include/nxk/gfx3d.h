@@ -199,9 +199,23 @@ struct Bloom3D {
     float clamp = 65000;     // brightest value entering the chain
 };
 
+// automatic exposure (eye adaptation): the image's log luminance (64 x 64, optionally center weighted) reduced to 1 x 1
+// on the GPU, then moved toward key - average + compensation (stops, clamped to the limits) from the previous frame's
+// value at the given speeds; the result multiplies the image before bloom and the output transform. Nothing is read back
+struct Exposure3D {
+    bool enabled = false;
+    bool centerWeighted = true;
+    float compensation = 0;                  // stops over middle gray (0.18)
+    float limitMin = -3, limitMax = 3;       // stops
+    float speedDarkToLight = 3, speedLightToDark = 1;
+    float deltaTime = 1.0f / 60;             // seconds since the last postProcess
+    bool reset = false;                      // start from the target (scene change, first frame)
+};
+
 // `hdr`: RGBA16F render texture of linear color; draws every pixel of the current target. `fxaa`: the result goes
 // through an LDR texture and FXAA (edge smoothing) on its way to the target
-void postProcess(TextureId hdr, const OutputTransform& output, const Bloom3D& bloom, bool fxaa = false);
+void postProcess(TextureId hdr, const OutputTransform& output, const Bloom3D& bloom, bool fxaa = false,
+                 const Exposure3D* exposure = nullptr);
 
 // projection matrices for clip z in [0, 1] (fovY in radians)
 void perspective(float fovY, float aspect, float zNear, float zFar, float out[16]);
