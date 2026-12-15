@@ -64,16 +64,24 @@ struct Light3D {
 };
 constexpr int kMaxLights3D = 16;
 
+// one cascade of the directional shadow: a part of the map covering a part of the view
+struct ShadowCascade3D {
+    float matrix[16];             // world -> the cascade's clip space (the shadow pass's viewProjection)
+    float rect[4] = {0, 0, 1, 1}; // where it is in the map: x, y, width, height (0..1, y down like the viewport)
+    float normalBias = 0.05f;     // receiver offset along its normal (world units)
+    float depthBias = 0.0005f;    // compared depth offset (clip z)
+    float penumbra = 0;           // quality 2: penumbra texels per unit of map depth (clip z): depth span x 2 tan(sun angle / 2) / texel
+};
+constexpr int kMaxShadowCascades3D = 4;
+
 struct Shadow3D {
     TextureId map = 0;         // createShadowMap texture, 0 = no shadows
-    float matrix[16];          // world -> the map's clip space (the shadow pass's viewProjection)
     int light = 0;             // index into View3D::lights of the light it darkens
     float strength = 1;        // 0..1
-    float normalBias = 0.05f;  // receiver offset along its normal (world units)
-    float depthBias = 0.0005f; // compared depth offset (clip z)
     bool soft = true;          // filtered (see quality), else one tap
     int quality = 0;           // soft filter: 0 = 3 x 3 taps, 1 = 16 Vogel taps (3 texels), 2 = contact hardening (PCSS-like)
-    float penumbra = 0;        // quality 2: penumbra texels per unit of map depth (clip z): depth span x 2 tan(sun angle / 2) / texel
+    int cascadeCount = 1;      // smallest first: a point is shadowed by the first cascade holding it
+    ShadowCascade3D cascades[kMaxShadowCascades3D];
 };
 
 // one tile of the point / spot shadow atlas (View3D::localShadowMap)
@@ -229,8 +237,8 @@ struct Draw3D {
 
 // ---- shadows: one depth map, rendered by a shadow pass, read by the lit shading of one light (filtered taps)
 
-// a depth texture for shadow passes (size x size, 32-bit float depth)
-TextureId createShadowMap(int size);
+// a depth texture for shadow passes (width x height texels, height 0 = square; 32-bit float depth)
+TextureId createShadowMap(int width, int height = 0);
 
 // draws depth only into `map`; the caller begins its next target afterwards (gfx::beginTarget)
 void beginShadowPass(TextureId map, const float viewProjection[16], float slopeBias = 2.0f, float constantBias = 2.0f);

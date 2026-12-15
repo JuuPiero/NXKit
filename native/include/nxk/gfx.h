@@ -57,6 +57,14 @@ int textureWidth(TextureId t);
 int textureHeight(TextureId t);
 size_t textureBytes();
 
+// the pixels (x, y, w, h: rows top-down) of a texture / render texture, 0 = the screen (inside a frame: what was drawn
+// so far, else the last frame presented) as RGBA8 into `out` (w * h * 4 bytes; half floats are encoded to sRGB). Waits
+// for the GPU. False for cube / depth textures or a rectangle outside the image
+bool readTexture(TextureId t, int x, int y, int w, int h, void* out);
+// the whole image of `from` (0 = the screen) into the render texture `to` (same size and format), inside a frame
+bool copyTexture(TextureId from, TextureId to);
+bool isHalfTexture(TextureId t);  // RGBA16F: linear colors
+
 // frame
 void beginFrame();
 // target: 0 = the screen. `view` = world rectangle shown in the w x h viewport (x, y, w, h; y down)

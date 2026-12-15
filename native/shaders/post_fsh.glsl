@@ -36,13 +36,12 @@ layout (std140, binding = 0) uniform Post {
     vec4 exposureAdapt;  // dt, speed dark -> light, light -> dark, history valid
     vec4 exposureOn;     // x = 1: the image is multiplied by exp2(exposure)
     mat4 invViewProj;    // fog: clip -> world
-    mat4 shadowMatrix;   // fog: world -> the shadow map's clip space
     mat4 prevViewProj;   // fog: last frame's world -> clip
     vec4 fogParams;      // density, base height, ln 2 / falloff, max distance
     vec4 fogParams2;     // anisotropy, light intensity, steps, frame
     vec4 fogAlbedo;      // w = shadow strength
-    vec4 fogAmbient;     // w = 1 shadow map
-    vec4 fogLight;       // towards the light, w = shadow depth bias
+    vec4 fogAmbient;     // w = shadow cascades (0 = no shadow map)
+    vec4 fogLight;       // towards the light
     vec4 fogLightColor;  // w = history valid
     vec4 fogTexel;       // 1 / size, size of the fog image
     vec4 zParams;        // projection [10], [14], 1 = orthographic
@@ -60,6 +59,9 @@ layout (std140, binding = 0) uniform Post {
     vec4 motion;         // intensity, clamp, samples
     vec4 panini;         // view extents, distance, crop scale
     vec4 probeInfo;      // probe passes: target level, cube level (24) / linear source (25), source texels per texel (25)
+    mat4 shadowMatrix[4]; // fog: world -> each shadow cascade's clip space
+    vec4 cascadeRect[4];  // fog: where each cascade is in the map (uv)
+    vec4 cascadeBias;     // fog: depth bias of each cascade
 };
 
 // clip y up = texture row 0 (render targets): uv (0, 0) = top left
@@ -69,11 +71,14 @@ vec3 worldAt(vec2 uv, float z) {
 }
 float eyeDepth(float d) { return zParams.z > 0.5 ? (zParams.y - d) / zParams.x : zParams.y / (d + zParams.x); }
 float fogShadow(vec3 P) {
-    if (fogAmbient.w < 0.5) return 1.0;
-    vec4 s = shadowMatrix * vec4(P, 1.0);
-    vec3 c = s.xyz / s.w;
-    if (c.z <= 0.0 || c.z >= 1.0 || abs(c.x) >= 1.0 || abs(c.y) >= 1.0) return 1.0;
-    return mix(1.0, texture(shadowTex, vec3(c.x * 0.5 + 0.5, 0.5 - 0.5 * c.y, c.z - fogLight.w)), fogAlbedo.w);
+    int count = int(fogAmbient.w);
+    for (int k = 0; k < count; k++) {
+        vec3 c = (shadowMatrix[k] * vec4(P, 1.0)).xyz;
+        if (c.z <= 0.0 || c.z >= 1.0 || abs(c.x) >= 0.998 || abs(c.y) >= 0.998) continue;
+        vec2 uv = cascadeRect[k].xy + vec2(c.x * 0.5 + 0.5, 0.5 - 0.5 * c.y) * cascadeRect[k].zw;
+        return mix(1.0, texture(shadowTex, vec3(uv, c.z - cascadeBias[k])), fogAlbedo.w);
+    }
+    return 1.0;
 }
 float fogIgn(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
 

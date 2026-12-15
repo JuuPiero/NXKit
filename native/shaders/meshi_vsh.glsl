@@ -39,9 +39,11 @@ layout (std140, binding = 0) uniform Frame {
     vec4 skyTop, skyHorizon, skyGround;
     vec4 counts;        // x = lights
     Light lights[16];
-    mat4 shadowMatrix;
+    mat4 shadowMatrix[4];
     vec4 shadowParams;
     vec4 shadowParams2;
+    vec4 cascadeRect[4];
+    vec4 cascadeBias[4];
     mat4 frameView;       // world -> view
     mat4 frameProjection; // view -> clip
 };

@@ -59,5 +59,10 @@ Nintendo Switch homebrew kit (libnx + deko3d) shared by TypeScript engines' Swit
   shaders stop before them (a shorter block over the same buffer). Shadow pass / postProcess state is undone
   through `bind2D()` too (postProcess also rebinds the caller's target, remembered by beginTarget in `g_target`).
   Textures created during a frame write their descriptor into that frame's command list (`markDescriptor`).
+  Directional shadow cascades (`Shadow3D::cascades`, smallest first) share one map: the shader takes the first one
+  holding the point and clamps its filter taps to that cascade's rect; `FrameUbo` and `PostUbo` (fog) both carry them.
+  `readTexture` (CPU copy of a texture / the screen, half floats as sRGB bytes) submits the frame so far and waits:
+  one call costs a GPU stall. `copyTexture` uses the copy engine: don't give it an image rendered to and copied into
+  in the same frame (Eden returned the old pixels): draw a quad instead.
   Shadow maps are ZF32 images sampled through the compare sampler (index 6, Lequal); shadow casters are drawn with
   depth clamp + slope bias. The bloom chain is created lazily per target size (RGBA16F, no depth).

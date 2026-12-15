@@ -184,10 +184,10 @@ const Grass3D* g_grassParams = nullptr;  // drawGrass: read by prepareDraw (pipe
 // reflection probe maps of the current view (begin3D: View3D::probes), bound per draw by prepareDraw
 TextureId g_probeMaps[kMaxProbes3D] = {};
 int g_probeCount = 0;
-constexpr uint32_t kFrameUboSize = 4096;  // mesh_fsh.glsl Frame (3568 bytes)
+constexpr uint32_t kFrameUboSize = 4096;  // mesh_fsh.glsl Frame (3888 bytes)
 constexpr uint32_t kDrawUboSize = 512;    // Draw (272 bytes; uniform buffers are 256-byte aligned)
 constexpr uint32_t kShadowUboSize = 256;  // shadow_vsh.glsl Shadow (128 bytes)
-constexpr uint32_t kPostUboSize = 768;    // post_fsh.glsl Post (736 bytes)
+constexpr uint32_t kPostUboSize = 1024;   // post_fsh.glsl Post (1008 bytes)
 DkMemBlock g_ubo3dMem = nullptr;          // Frame, Draw, Shadow, Post, the constant vertex streams
 constexpr uint32_t kConstVertexAt = kFrameUboSize + kDrawUboSize + kShadowUboSize + kPostUboSize;  // white, uv 0 (bindMeshStreams)
 bool g_drawUv1 = false;                   // drawMeshRanges: the mesh has a uv1 stream (read by prepareDraw)
@@ -864,12 +864,96 @@ static TextureId makeRenderTexture(int w, int h, Filter f, Format format, bool d
     return id;
 }
 
+// what the frame recorded so far goes to the GPU; recording continues (the state stays in the queue)
+static void submitPartial() {
+    flush();
+    if (DkCmdList list = dkCmdBufFinishList(g_cmd)) dkQueueSubmitCommands(g_queue, list);
+}
+
+bool isHalfTexture(TextureId t) { return t && t <= g_tex.size() && g_tex[t - 1].half; }
+
+bool readTexture(TextureId id, int x, int y, int w, int h, void* out) {
+    if (id > g_tex.size() || (id && (!g_tex[id - 1].used || g_tex[id - 1].cube || g_tex[id - 1].depth))) return false;
+    const int tw = id ? g_tex[id - 1].w : g_cfg.width, th = id ? g_tex[id - 1].h : g_cfg.height;
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > tw || y + h > th) return false;
+    const bool half = id && g_tex[id - 1].half;
+    static DkMemBlock mem = nullptr, cmdMem = nullptr;
+    static DkCmdBuf cmd = nullptr;
+    static uint32_t size = 0;
+    const uint32_t bytes = (uint32_t)w * (uint32_t)h * (half ? 8u : 4u);
+    if (bytes > size) {
+        if (mem) dkMemBlockDestroy(mem);
+        mem = makeBlock(bytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        size = mem ? bytes : 0;
+        if (!mem) return false;
+    }
+    if (!cmd) {
+        cmdMem = makeBlock(DK_MEMBLOCK_ALIGNMENT, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        DkCmdBufMaker m;
+        dkCmdBufMakerDefaults(&m, g_dev);
+        cmd = dkCmdBufCreate(&m);
+    }
+    if (g_inFrame) submitPartial();
+    dkQueueWaitIdle(g_queue);  // (also: the previous list of `cmd` is done)
+    dkCmdBufClear(cmd);
+    dkCmdBufAddMemory(cmd, cmdMem, 0, DK_MEMBLOCK_ALIGNMENT);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+    DkImageView view;
+    dkImageViewDefaults(&view, id ? &g_tex[id - 1].image : &g_fb[g_fbSlot]);
+    DkImageRect rect = {(uint32_t)x, (uint32_t)y, 0, (uint32_t)w, (uint32_t)h, 1};
+    DkCopyBuf dst = {dkMemBlockGetGpuAddr(mem), 0, 0};
+    dkCmdBufCopyImageToBuffer(cmd, &view, &rect, &dst, 0);
+    dkQueueSubmitCommands(g_queue, dkCmdBufFinishList(cmd));
+    dkQueueWaitIdle(g_queue);
+    const void* src = dkMemBlockGetCpuAddr(mem);
+    if (!half) {
+        memcpy(out, src, bytes);
+        return true;
+    }
+    static std::vector<uint8_t> lut;  // half float bits -> sRGB byte
+    if (lut.empty()) {
+        lut.resize(65536);
+        for (uint32_t b = 0; b < 65536; b++) {
+            const uint32_t e = b >> 10 & 31, m = b & 1023;
+            float v = e == 0 ? (float)m / 16777216.0f : e == 31 ? (m ? 0.0f : 1.0f) : ldexpf((float)(1024 + m), (int)e - 25);
+            if (b & 0x8000) v = 0;
+            v = v > 1 ? 1 : v;
+            lut[b] = (uint8_t)((v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1 / 2.4f) - 0.055f) * 255.0f + 0.5f);
+        }
+    }
+    const uint16_t* s = (const uint16_t*)src;
+    uint8_t* o = (uint8_t*)out;
+    for (size_t i = 0; i < (size_t)w * h; i++, s += 4, o += 4) {
+        for (int c = 0; c < 3; c++) o[c] = lut[s[c]];
+        const uint32_t e = s[3] >> 10 & 31;  // alpha is linear
+        const float a = s[3] & 0x8000 ? 0 : e == 0 ? 0 : e >= 15 ? 1 : ldexpf((float)(1024 + (s[3] & 1023)), (int)e - 25);
+        o[3] = (uint8_t)(a * 255.0f + 0.5f);
+    }
+    return true;
+}
+
+bool copyTexture(TextureId from, TextureId to) {
+    if (!g_inFrame || !to || to > g_tex.size() || from > g_tex.size() || from == to) return false;
+    const Tex& d = g_tex[to - 1];
+    const int w = from ? g_tex[from - 1].w : g_cfg.width, h = from ? g_tex[from - 1].h : g_cfg.height;
+    if (!d.used || d.w != w || d.h != h || d.half != (from && g_tex[from - 1].half)) return false;
+    flush();
+    dkCmdBufBarrier(g_cmd, DkBarrier_Fragments, 0);
+    DkImageView a, b;
+    dkImageViewDefaults(&a, from ? &g_tex[from - 1].image : &g_fb[g_fbSlot]);
+    dkImageViewDefaults(&b, &d.image);
+    DkImageRect rect = {0, 0, 0, (uint32_t)w, (uint32_t)h, 1};
+    dkCmdBufCopyImage(g_cmd, &a, &rect, &b, &rect, 0);
+    dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    return true;
+}
+
 TextureId createRenderTexture(int w, int h, Filter f, Format format) { return makeRenderTexture(w, h, f, format, true); }
 
 void destroyTexture(TextureId id) {
     if (id == 0 || id > g_tex.size() || !g_tex[id - 1].used) return;
-    if (g_inFrame) flush();
-    // the GPU may still read it: wait (destruction is rare: scene changes)
+    // the GPU may still read it, and so may what this frame recorded: submit and wait (destruction is rare: scene changes)
+    if (g_inFrame) submitPartial();
     dkQueueWaitIdle(g_queue);
     Tex& t = g_tex[id - 1];
     if (g_fog.depthOf == id && g_fog.depth) {
@@ -1173,7 +1257,8 @@ struct FrameUbo {
     float outParams[4], colorFilter[4], vignetteColor[4], viewportInfo[4];
     float skyTop[4], skyHorizon[4], skyGround[4], counts[4];
     float lights[kMaxLights3D][16];
-    float shadowMatrix[16], shadowParams[4], shadowParams2[4];
+    float shadowMatrix[kMaxShadowCascades3D][16], shadowParams[4], shadowParams2[4];
+    float cascadeRect[kMaxShadowCascades3D][4], cascadeBias[kMaxShadowCascades3D][4];
     float view[16], projection[16];
     float localShadowInfo[4];
     float tileMatrix[kMaxShadowTiles3D][16], tileRect[kMaxShadowTiles3D][4], tileParams[kMaxShadowTiles3D][4];
@@ -1196,12 +1281,12 @@ struct PostUbo {
     float exposureParams[4];  // key log2, compensation, min, max (adapt) | center weight, aspect (luminance)
     float exposureAdapt[4];   // dt, speed dark -> light, light -> dark, history valid
     float exposureOn[4];      // x = 1: multiply by exp2(exposure texture)
-    float invViewProj[16], shadowMatrix[16], prevViewProj[16];
+    float invViewProj[16], prevViewProj[16];
     float fog[4];             // density, base height, ln 2 / falloff, max distance
     float fog2[4];            // anisotropy, light intensity, steps, frame
     float fogAlbedo[4];       // w = shadow strength
-    float fogAmbient[4];      // w = 1 shadow map
-    float fogLight[4];        // towards the light, w = shadow depth bias
+    float fogAmbient[4];      // w = shadow cascades (0 = no shadow map)
+    float fogLight[4];        // towards the light
     float fogLightColor[4];   // w = history valid
     float fogTexel[4];        // 1 / size, size of the fog image
     float zParams[4];         // projection [10], [14], 1 = orthographic
@@ -1219,6 +1304,7 @@ struct PostUbo {
     float motion[4];          // intensity, clamp, samples
     float panini[4];          // view extents, distance, crop scale
     float probeInfo[4];       // probe passes: target level
+    float shadowMatrix[kMaxShadowCascades3D][16], cascadeRect[kMaxShadowCascades3D][4], cascadeBias[4];  // fog: the shadow map's cascades
 };
 static_assert(sizeof(PostUbo) <= kPostUboSize, "Post UBO");
 static_assert(sizeof(DrawUbo) <= kDrawUboSize, "Draw UBO");
@@ -1363,6 +1449,7 @@ void updateMesh(MeshId id, const Vertex3D* vertices, const float* colors) {
 
 void destroyMesh(MeshId id) {
     if (!id || id > g_meshes.size() || !g_meshes[id - 1].mem) return;
+    if (g_inFrame) submitPartial();
     dkQueueWaitIdle(g_queue);  // the GPU may still read it (rare: scene changes)
     g_meshBytes -= g_meshes[id - 1].bytes;
     dkMemBlockDestroy(g_meshes[id - 1].mem);
@@ -1474,13 +1561,20 @@ void begin3D(const View3D& v) {
     const bool shadow = sh.map && sh.map <= g_tex.size() && g_tex[sh.map - 1].used && g_tex[sh.map - 1].depth && sh.light >= 0 && sh.light < n;
     u.shadowParams[0] = shadow ? (float)sh.light : -1.0f;
     if (shadow) {
-        memcpy(u.shadowMatrix, sh.matrix, sizeof u.shadowMatrix);
         u.shadowParams[1] = sh.strength;
         u.shadowParams[2] = 1.0f / (float)g_tex[sh.map - 1].w;
-        u.shadowParams[3] = sh.normalBias;
-        u.shadowParams2[0] = sh.depthBias;
-        // filter mode: 0 hard, 1 = 3 x 3, 2 = 16 Vogel taps, < 0 = contact hardening with -mode penumbra texels per unit depth
-        u.shadowParams2[1] = !sh.soft ? 0.0f : sh.quality >= 2 && sh.penumbra > 0 ? -sh.penumbra : sh.quality >= 1 ? 2.0f : 1.0f;
+        u.shadowParams[3] = 1.0f / (float)g_tex[sh.map - 1].h;
+        const int cascades = sh.cascadeCount < 1 ? 1 : sh.cascadeCount > kMaxShadowCascades3D ? kMaxShadowCascades3D : sh.cascadeCount;
+        u.shadowParams2[0] = (float)cascades;
+        for (int i = 0; i < cascades; i++) {
+            const ShadowCascade3D& c = sh.cascades[i];
+            memcpy(u.shadowMatrix[i], c.matrix, sizeof c.matrix);
+            memcpy(u.cascadeRect[i], c.rect, sizeof c.rect);
+            u.cascadeBias[i][0] = c.normalBias;
+            u.cascadeBias[i][1] = c.depthBias;
+            // filter mode: 0 hard, 1 = 3 x 3, 2 = 16 Vogel taps, < 0 = contact hardening with -mode penumbra texels per unit depth
+            u.cascadeBias[i][2] = !sh.soft ? 0.0f : sh.quality >= 2 && c.penumbra > 0 ? -c.penumbra : sh.quality >= 1 ? 2.0f : 1.0f;
+        }
     }
     DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo3dMem);
     dkCmdBufPushConstants(g_cmd, ubo, kFrameUboSize, 0, sizeof u, &u);
@@ -1841,18 +1935,20 @@ void end3D() {
 
 // ---------------------------------------------------------------- shadow maps
 
-TextureId createShadowMap(int size) {
-    if (!g_dev || size <= 0) return 0;
+TextureId createShadowMap(int width, int height) {
+    if (height <= 0) height = width;
+    if (!g_dev || width <= 0) return 0;
     TextureId id = allocId();
     if (!id) return 0;
     Tex& t = g_tex[id - 1];
     t = Tex();
     DkImageLayout layout;
-    layoutFor(&layout, size, size, DkImageFormat_ZF32, DkImageFlags_UsageRender);
+    layoutFor(&layout, width, height, DkImageFormat_ZF32, DkImageFlags_UsageRender);
     if (!makeImage(&t.image, &t.mem, layout)) return 0;
     t.used = true;
     t.depth = true;
-    t.w = t.h = size;
+    t.w = width;
+    t.h = height;
     t.bytes = (uint32_t)dkImageLayoutGetSize(&layout);
     g_texBytes += t.bytes;
     markDescriptor(id);
@@ -2082,7 +2178,12 @@ void volumetricFog(TextureId hdr, int srcW, int srcH, const View3D& v, const Vol
     memcpy(u.prevViewProj, F.prevViewProj, sizeof vp);
     const Shadow3D& sh = v.shadow;
     const bool shadow = f.shadowed && sh.map && sh.map <= g_tex.size() && g_tex[sh.map - 1].used && g_tex[sh.map - 1].depth;
-    if (shadow) memcpy(u.shadowMatrix, sh.matrix, sizeof u.shadowMatrix);
+    const int cascades = !shadow ? 0 : sh.cascadeCount < 1 ? 1 : sh.cascadeCount > kMaxShadowCascades3D ? kMaxShadowCascades3D : sh.cascadeCount;
+    for (int i = 0; i < cascades; i++) {
+        memcpy(u.shadowMatrix[i], sh.cascades[i].matrix, sizeof u.shadowMatrix[i]);
+        memcpy(u.cascadeRect[i], sh.cascades[i].rect, sizeof u.cascadeRect[i]);
+        u.cascadeBias[i] = sh.cascades[i].depthBias;
+    }
     u.fog[0] = f.density > 0 ? f.density : 0;
     u.fog[1] = f.baseHeight;
     u.fog[2] = 0.69314718f / (f.heightFalloff > 0.01f ? f.heightFalloff : 0.01f);
@@ -2092,8 +2193,8 @@ void volumetricFog(TextureId hdr, int srcW, int srcH, const View3D& v, const Vol
     u.fog2[2] = (float)(f.steps < 1 ? 1 : f.steps > 64 ? 64 : f.steps);
     u.fog2[3] = f.temporal ? (float)(F.frame++ & 1023) : 0;
     set3(u.fogAlbedo, f.albedo, shadow ? sh.strength : 0);
-    set3(u.fogAmbient, f.ambient, shadow ? 1.0f : 0.0f);
-    set3(u.fogLight, f.lightDirection, sh.depthBias);
+    set3(u.fogAmbient, f.ambient, (float)cascades);
+    set3(u.fogLight, f.lightDirection, 0);
     set3(u.fogLightColor, f.lightColor, F.valid && f.temporal ? 1.0f : 0.0f);
     u.fogTexel[0] = 1.0f / (float)fw, u.fogTexel[1] = 1.0f / (float)fh, u.fogTexel[2] = (float)fw, u.fogTexel[3] = (float)fh;
     const bool ortho = v.projection[15] > 0.5f;

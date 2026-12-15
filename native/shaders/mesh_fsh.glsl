@@ -41,9 +41,11 @@ layout (std140, binding = 0) uniform Frame {
     vec4 skyTop, skyHorizon, skyGround;
     vec4 counts;
     Light lights[16];
-    mat4 shadowMatrix;  // world -> the shadow map's clip space
-    vec4 shadowParams;  // light index (-1 = none), strength, 1 / map size, normal bias
-    vec4 shadowParams2; // depth bias, soft
+    mat4 shadowMatrix[4]; // world -> each shadow cascade's clip space (smallest first)
+    vec4 shadowParams;  // light index (-1 = none), strength, 1 / map width, 1 / map height
+    vec4 shadowParams2; // cascade count
+    vec4 cascadeRect[4];  // where each cascade is in the map: x, y, width, height (uv)
+    vec4 cascadeBias[4];  // normal bias, depth bias, filter mode (0 hard, 1 3 x 3 taps, 2 Vogel taps, < 0 contact hardening)
     mat4 frameView;       // world -> view
     mat4 frameProjection; // view -> clip
     vec4 localShadowInfo; // 1 / atlas size, tile count
@@ -175,43 +177,53 @@ vec3 outputTransform(vec3 c) {
 // per pixel; contact hardening = blocker search by depth thresholds (a compared map can't be read raw): F(d) =
 // shadowed fraction at z - d over the penumbra d would cast, mean blocker distance = integral of F / F(0)
 float shadowIgn() { return fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))); }
-float shadowTaps(vec3 c, float radius, float phi, int n) {
+// (radii in texels; box = the cascade's part of the map: taps never read its neighbours)
+float shadowTaps(vec3 c, vec4 box, float radius, float phi, int n) {
     float s = 0.0;
     for (int i = 0; i < n; i++) {
         float r = sqrt((float(i) + 0.5) / float(n)), th = float(i) * 2.39996323 + phi;
-        s += texture(shadowTex, vec3(c.xy + vec2(cos(th), sin(th)) * r * radius, c.z));
+        s += texture(shadowTex, vec3(clamp(c.xy + vec2(cos(th), sin(th)) * r * radius * shadowParams.zw, box.xy, box.zw), c.z));
     }
     return s / float(n);
 }
-float filterShadow(vec3 c, float texel, float mode) {
+float filterShadow(vec3 c, vec4 box, float mode) {
     float phi = shadowIgn() * 6.2831853;
-    if (mode > 1.5) return shadowTaps(c, 3.0 * texel, phi, 16);
+    if (mode > 1.5) return shadowTaps(c, box, 3.0, phi, 16);
     float k = -mode;
     const float P0 = 2.0, P1 = 6.0, P2 = 16.0, P3 = 48.0;
-    float f0 = 1.0 - shadowTaps(c, texel, phi, 4);
-    float f1 = 1.0 - shadowTaps(vec3(c.xy, c.z - P0 / k), 0.5 * P1 * texel, phi + 1.3, 6);
-    float f2 = 1.0 - shadowTaps(vec3(c.xy, c.z - P1 / k), 0.5 * P2 * texel, phi + 2.6, 6);
-    float f3 = 1.0 - shadowTaps(vec3(c.xy, c.z - P2 / k), 0.5 * P3 * texel, phi + 3.9, 6);
+    float f0 = 1.0 - shadowTaps(c, box, 1.0, phi, 4);
+    float f1 = 1.0 - shadowTaps(vec3(c.xy, c.z - P0 / k), box, 0.5 * P1, phi + 1.3, 6);
+    float f2 = 1.0 - shadowTaps(vec3(c.xy, c.z - P1 / k), box, 0.5 * P2, phi + 2.6, 6);
+    float f3 = 1.0 - shadowTaps(vec3(c.xy, c.z - P2 / k), box, 0.5 * P3, phi + 3.9, 6);
     float fMax = max(max(f0, f1), max(f2, f3));
     if (fMax <= 0.0) return 1.0;
     float area = (f0 + f1) * 0.5 * P0 + (f1 + f2) * 0.5 * (P1 - P0) + (f2 + f3) * 0.5 * (P2 - P1) + f3 * (P3 - P2);
-    return shadowTaps(c, 0.5 * clamp(area / fMax, 1.0, P3) * texel, phi, 16);
+    return shadowTaps(c, box, 0.5 * clamp(area / fMax, 1.0, P3), phi, 16);
 }
 
-// 1 = lit, 0 = in shadow (filtered when soft: shadowParams2.y = 1 3 x 3 taps, 2 Vogel taps, < 0 contact hardening)
+// 1 = lit, 0 = in shadow: the first (smallest) cascade holding the point, 2 texels from its border but for the last one
 float shadowFactor(vec3 N) {
-    vec4 p = shadowMatrix * vec4(vWorld + N * shadowParams.w, 1.0);
-    p.xyz /= p.w;
-    if (p.z <= 0.0 || p.z >= 1.0 || abs(p.x) >= 1.0 || abs(p.y) >= 1.0) return 1.0;
-    vec2 uv = vec2(p.x * 0.5 + 0.5, 0.5 - 0.5 * p.y);
-    float z = p.z - shadowParams2.x;
+    int count = int(shadowParams2.x), k = 0;
+    vec3 p = vec3(2.0);
+    vec4 rect = vec4(0.0), bias = vec4(0.0);
+    for (; k < count; k++) {
+        rect = cascadeRect[k];
+        bias = cascadeBias[k];
+        p = (shadowMatrix[k] * vec4(vWorld + N * bias.x, 1.0)).xyz;
+        vec2 border = k + 1 < count ? 1.0 - 4.0 * shadowParams.zw / rect.zw : vec2(1.0);
+        if (p.z > 0.0 && p.z < 1.0 && abs(p.x) < border.x && abs(p.y) < border.y) break;
+    }
+    if (k >= count) return 1.0;
+    vec2 uv = rect.xy + vec2(p.x * 0.5 + 0.5, 0.5 - 0.5 * p.y) * rect.zw;
+    vec4 box = vec4(rect.xy + 0.5 * shadowParams.zw, rect.xy + rect.zw - 0.5 * shadowParams.zw);
+    float z = p.z - bias.y;
     float s;
-    if (shadowParams2.y > 1.5 || shadowParams2.y < 0.0) {
-        s = filterShadow(vec3(uv, z), shadowParams.z, shadowParams2.y);
-    } else if (shadowParams2.y > 0.5) {
+    if (bias.z > 1.5 || bias.z < 0.0) {
+        s = filterShadow(vec3(uv, z), box, bias.z);
+    } else if (bias.z > 0.5) {
         s = 0.0;
         for (int y = -1; y <= 1; y++)
-            for (int x = -1; x <= 1; x++) s += texture(shadowTex, vec3(uv + vec2(x, y) * shadowParams.z, z));
+            for (int x = -1; x <= 1; x++) s += texture(shadowTex, vec3(clamp(uv + vec2(x, y) * shadowParams.zw, box.xy, box.zw), z));
         s *= 1.0 / 9.0;
     } else {
         s = texture(shadowTex, vec3(uv, z));
