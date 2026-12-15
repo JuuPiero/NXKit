@@ -345,6 +345,54 @@ struct PostPasses3D {
     Panini3D panini;
 };
 
+// passes over a camera's image before its overlays and post-processing, all reading its depth and written back into it (URP's
+// / com.pia.urp's names and defaults), in this order: decals, ambient occlusion, contact shadows, screen space
+// reflections, volumetric fog, temporal anti-aliasing
+struct Decal3D {
+    TextureId texture = 0;          // 0 = white; sampled with its own wrap / filter
+    bool linearTexture = false;     // else sRGB bytes
+    float color[4] = {1, 1, 1, 1};  // linear
+    float rows[3][4] = {};          // world -> box space (inside: -0.5 .. 0.5), three rows
+    float forward[3] = {0, 0, 1};   // projection direction
+    float angleStart = 180, angleEnd = 180;  // degrees: fades on surfaces turned away (end >= 180 = no fade)
+    float opacity = 1;
+    float uvScale[2] = {1, 1}, uvOffset[2] = {0, 0};
+};
+struct ContactShadows3D {
+    bool enabled = false;
+    float length = 0.15f, opacity = 1, thickness = 0.15f;
+    int samples = 10;               // at most 64
+    float maxDistance = 50, fadeDistance = 5;
+    float lightDirection[3] = {0, 1, 0};  // towards the light
+};
+struct ScreenSpaceReflections3D {
+    bool enabled = false;
+    float intensity = 1, maxDistance = 20;
+    int steps = 32;                 // at most 64
+    float thickness = 0.3f, minSurfaceUp = 0.7f, fresnelPower = 1, edgeFade = 0.1f;
+    float accumulation = 0.9f;      // weight of the previous frames (0 = this frame only)
+};
+struct TemporalAA3D {
+    bool enabled = false;
+    float blend = 0.875f, varianceClamp = 0.9f;
+    float sharpening = 0;           // 0..1
+    float jitter[2] = {0, 0};       // the view's projection jitter (ndc, y up: x = ndc offset of the image)
+};
+struct ImagePasses3D {
+    const Decal3D* decals = nullptr;
+    int decalCount = 0;
+    Ssao3D ssao;
+    ContactShadows3D contactShadows;
+    ScreenSpaceReflections3D reflections;
+    const VolumetricFog3D* fog = nullptr;
+    TemporalAA3D taa;
+    uint32_t camera = 0;            // one history is kept: another camera (or `reset`) starts it over
+    bool reset = false;
+};
+// `hdr`: the RGBA16F render texture `view` was drawn into (its current target or not); leaves `hdr` bound by the caller's
+// next beginTarget
+void imagePasses(TextureId hdr, const View3D& view, const ImagePasses3D& passes);
+
 // `hdr`: RGBA16F render texture of linear color; draws every pixel of the current target. `fxaa`: the result goes
 // through an LDR texture and FXAA (edge smoothing) on its way to the target
 void postProcess(TextureId hdr, const OutputTransform& output, const Bloom3D& bloom, bool fxaa = false,

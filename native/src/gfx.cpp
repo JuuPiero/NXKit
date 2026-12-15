@@ -48,6 +48,8 @@ extern const uint8_t nxk_shader_post_vsh[];
 extern const uint32_t nxk_shader_post_vsh_size;
 extern const uint8_t nxk_shader_post_fsh[];
 extern const uint32_t nxk_shader_post_fsh_size;
+extern const uint8_t nxk_shader_image_fsh[];
+extern const uint32_t nxk_shader_image_fsh_size;
 
 namespace nxk {
 namespace gfx {
@@ -125,7 +127,7 @@ uint32_t g_spriteSerial = 0;
 uint32_t g_curShader = 0;                   // State::shader of the next draws
 DkMemBlock g_spriteUbo = nullptr;            // their block (pushed per batch)
 DkShader g_meshiVsh, g_shadowiVsh, g_grassVsh;
-DkShader g_meshVsh, g_meshcVsh, g_meshFsh, g_skyVsh, g_skyFsh, g_shadowVsh, g_shadowFsh, g_postVsh, g_postFsh;
+DkShader g_meshVsh, g_meshcVsh, g_meshFsh, g_skyVsh, g_skyFsh, g_shadowVsh, g_shadowFsh, g_postVsh, g_postFsh, g_imageFsh;
 DkMemBlock g_dynMem = nullptr;
 uint32_t g_slice = 0;
 DkCmdBuf g_cmd = nullptr;
@@ -240,6 +242,14 @@ struct PassChain {
     bool motionValid = false;
     float prevViewProj[16];
 } g_passes;
+// imagePasses: reflection trace + histories (reflections, temporal AA) ping-pong of one camera
+struct ImageChain {
+    TextureId trace = 0, ssr[2] = {}, taa[2] = {};
+    int w = 0, h = 0, ssrRead = 0, taaRead = 0;
+    bool ssrValid = false, taaValid = false;
+    uint32_t camera = 0, frame = 0;
+    float prevViewProj[16], prevJitter[2] = {};
+} g_image;
 struct State3D {
     Blend blend = Blend::None;
     Cull cull = Cull::None;
@@ -583,6 +593,7 @@ bool init(const Config& c) {
     load(&g_grassVsh, nxk_shader_grass_vsh, nxk_shader_grass_vsh_size);
     load(&g_shadowiVsh, nxk_shader_shadowi_vsh, nxk_shader_shadowi_vsh_size);
     load(&g_postFsh, nxk_shader_post_fsh, nxk_shader_post_fsh_size);
+    load(&g_imageFsh, nxk_shader_image_fsh, nxk_shader_image_fsh_size);
 
     // per-frame memory: command memory, vertex stream, index stream
     g_vtxCap = c.vertexBytes / sizeof(Vertex);
@@ -1307,6 +1318,11 @@ struct PostUbo {
     float shadowMatrix[kMaxShadowCascades3D][16], cascadeRect[kMaxShadowCascades3D][4], cascadeBias[4];  // fog: the shadow map's cascades
 };
 static_assert(sizeof(PostUbo) <= kPostUboSize, "Post UBO");
+struct ImageUbo {  // image_fsh.glsl Image (pushed into the post block)
+    float viewProj[16], invViewProj[16], prevViewProj[16];
+    float size[4], zParams[4], p[7][4];
+};
+static_assert(sizeof(ImageUbo) <= kPostUboSize, "Image UBO");
 static_assert(sizeof(DrawUbo) <= kDrawUboSize, "Draw UBO");
 
 void set3(float* d, const float* s, float w) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = w; }
@@ -2484,16 +2500,19 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
     g_fragMode = g_fragCutoff = -1;
 }
 
-// ---------------------------------------------------------------- reflection probe maps
+// ---------------------------------------------------------------- reflection probe maps, image passes
 
 namespace {
 
-// the fixed state of post passes outside postProcess (probe maps): post shaders, no vertices / depth / blending
+void bindPassShaders(const DkShader& fsh) {
+    DkShader const* shaders[] = {&g_postVsh, &fsh};
+    dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
+}
+// the fixed state of post passes outside postProcess (probe maps, imagePasses): post shaders, no vertices / depth / blending
 void beginProbePasses() {
     if (g_in3D) end3D();
     flush();
-    DkShader const* shaders[] = {&g_postVsh, &g_postFsh};
-    dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
+    bindPassShaders(g_postFsh);
     dkCmdBufBindVtxAttribState(g_cmd, nullptr, 0);
     DkRasterizerState rs;
     dkRasterizerStateDefaults(&rs);
@@ -2540,7 +2559,131 @@ const float kFaceAxes[6][2][3] = {
     {{0, -1, 0}, {0, 0, -1}}, {{0, 0, 1}, {0, 1, 0}}, {{0, 0, -1}, {0, 1, 0}},
 };
 
+void imagePass(TextureId target, int w, int h, TextureId src, TextureId second, ImageUbo& u, float mode, bool blend) {
+    bindPostTarget(target, w, h, false);
+    if (blend) bindTransmittanceBlend();
+    u.zParams[3] = mode;
+    dkCmdBufPushConstants(g_cmd, dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize + kDrawUboSize + kShadowUboSize, kPostUboSize, 0, sizeof u, &u);
+    const uint32_t lin = samplerIndex(Filter::Linear, Wrap::Clamp);
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 0, dkMakeTextureHandle(src ? src : g_white, lin));
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 1, dkMakeTextureHandle(second ? second : g_white, lin));
+    dkCmdBufDraw(g_cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+    g_stats.drawCalls++;
+    if (blend) bindBlend(Blend::None, 0xF);
+}
+void dropImages(TextureId* t, int n) {
+    for (int i = 0; i < n; i++)
+        if (t[i]) destroyTexture(t[i]), t[i] = 0;
+}
+
 }  // namespace
+
+void imagePasses(TextureId hdr, const View3D& view, const ImagePasses3D& p) {
+    if (!g_inFrame || g_inShadow || !hdr || hdr > g_tex.size() || !g_tex[hdr - 1].used || !g_tex[hdr - 1].dsMem) return;
+    const int w = g_tex[hdr - 1].w, h = g_tex[hdr - 1].h;
+    const bool ssr = p.reflections.enabled && p.reflections.intensity > 0, taa = p.taa.enabled;
+    const bool contact = p.contactShadows.enabled && p.contactShadows.opacity > 0;
+    const bool fog = p.fog && p.fog->enabled;
+    if (!ssr && !taa && !contact && !fog && !p.ssao.enabled && p.decalCount <= 0) return;
+    beginProbePasses();
+    PostUbo post;
+    memset(&post, 0, sizeof post);
+    if (!bindViewDepth(hdr, w, h, view, post)) return endProbePasses();
+    ImageUbo u;
+    memset(&u, 0, sizeof u);
+    memcpy(u.viewProj, post.viewProj, sizeof u.viewProj);
+    memcpy(u.invViewProj, post.invViewProj, sizeof u.invViewProj);
+    memcpy(u.zParams, post.zParams, sizeof u.zParams);
+    u.size[0] = 1.0f / (float)w, u.size[1] = 1.0f / (float)h, u.size[2] = (float)w, u.size[3] = (float)h;
+    ImageChain& C = g_image;
+    if (C.w != w || C.h != h) {
+        dropImages(&C.trace, 1), dropImages(C.ssr, 2), dropImages(C.taa, 2);
+        C.w = w, C.h = h, C.ssrValid = C.taaValid = false;
+    }
+    if (C.camera != p.camera || p.reset) C.camera = p.camera, C.ssrValid = C.taaValid = false;
+    if (!ssr) C.ssrValid = false;
+    if (!taa) C.taaValid = false;
+
+    if (p.decalCount > 0) {
+        bindPassShaders(g_imageFsh);
+        for (int i = 0; i < p.decalCount; i++) {
+            const Decal3D& d = p.decals[i];
+            bindTex3D(2, d.texture);
+            memcpy(u.p[0], d.rows, sizeof d.rows);
+            set3(u.p[3], d.forward, d.linearTexture ? 1.0f : 0.0f);
+            u.p[4][0] = d.angleStart, u.p[4][1] = d.angleEnd, u.p[4][2] = d.opacity;
+            u.p[5][0] = d.uvScale[0], u.p[5][1] = d.uvScale[1], u.p[5][2] = d.uvOffset[0], u.p[5][3] = d.uvOffset[1];
+            memcpy(u.p[6], d.color, sizeof d.color);
+            imagePass(hdr, w, h, 0, 0, u, 0, true);
+        }
+    }
+    if (p.ssao.enabled) {
+        bindPassShaders(g_postFsh);
+        ambientOcclusion(hdr, w, h, p.ssao, post);
+    }
+    if (contact) {
+        const ContactShadows3D& c = p.contactShadows;
+        bindPassShaders(g_imageFsh);
+        u.p[0][0] = c.length > 0 ? c.length : 0, u.p[0][1] = c.opacity < 1 ? c.opacity : 1, u.p[0][2] = c.thickness > 1e-3f ? c.thickness : 1e-3f;
+        u.p[0][3] = (float)(c.samples < 1 ? 1 : c.samples > 64 ? 64 : c.samples);
+        set3(u.p[1], c.lightDirection, 0);
+        u.p[2][0] = c.maxDistance > 0 ? c.maxDistance : 0, u.p[2][1] = c.fadeDistance > 1e-3f ? c.fadeDistance : 1e-3f;
+        imagePass(hdr, w, h, 0, 0, u, 1, true);
+    }
+    if (ssr) {
+        const ScreenSpaceReflections3D& s = p.reflections;
+        if (!C.trace) C.trace = makeRenderTexture(w, h, Filter::Linear, Format::RGBA16F, false);
+        for (TextureId& t : C.ssr)
+            if (!t) t = makeRenderTexture(w, h, Filter::Linear, Format::RGBA16F, false), C.ssrValid = false;
+        if (C.trace && C.ssr[0] && C.ssr[1]) {
+            const float keep = s.accumulation < 0 ? 0 : s.accumulation > 0.98f ? 0.98f : s.accumulation;
+            const float intensity = s.intensity < 1 ? s.intensity : 1;
+            bindPassShaders(g_imageFsh);
+            u.p[0][0] = intensity, u.p[0][1] = s.maxDistance > 0.1f ? s.maxDistance : 0.1f;
+            u.p[0][2] = (float)(s.steps < 1 ? 1 : s.steps > 64 ? 64 : s.steps), u.p[0][3] = s.thickness > 1e-3f ? s.thickness : 1e-3f;
+            u.p[1][0] = s.minSurfaceUp, u.p[1][1] = s.fresnelPower > 0 ? s.fresnelPower : 0, u.p[1][2] = s.edgeFade > 0 ? s.edgeFade : 0;
+            u.p[1][3] = keep > 0 ? (float)(C.frame++ & 63) : 0;
+            imagePass(C.trace, w, h, hdr, 0, u, 2, false);
+            memcpy(u.prevViewProj, C.prevViewProj, sizeof u.prevViewProj);
+            u.p[0][0] = keep, u.p[0][1] = C.ssrValid && keep > 0 ? 1.0f : 0.0f;
+            const TextureId next = C.ssr[C.ssrRead ^ 1];
+            imagePass(next, w, h, C.trace, C.ssr[C.ssrRead], u, 3, false);
+            C.ssrRead ^= 1;
+            C.ssrValid = true;
+            u.p[0][0] = intensity;
+            imagePass(hdr, w, h, next, 0, u, 4, true);
+        }
+    }
+    if (fog) {
+        bindPassShaders(g_postFsh);
+        bindTex3D(3, g_white);
+        volumetricFog(hdr, w, h, view, *p.fog, post);
+        bindViewDepth(hdr, w, h, view, post);
+    }
+    const float jitter[2] = {p.taa.jitter[0] * 0.5f, p.taa.jitter[1] * -0.5f};  // uv, y down
+    if (taa) {
+        for (TextureId& t : C.taa)
+            if (!t) t = makeRenderTexture(w, h, Filter::Linear, Format::RGBA16F, false), C.taaValid = false;
+        if (C.taa[0] && C.taa[1]) {
+            bindPassShaders(g_imageFsh);
+            memcpy(u.prevViewProj, C.prevViewProj, sizeof u.prevViewProj);
+            u.p[0][0] = p.taa.blend < 0 ? 0 : p.taa.blend > 0.98f ? 0.98f : p.taa.blend;
+            u.p[0][1] = p.taa.varianceClamp > 0.1f ? p.taa.varianceClamp : 0.1f, u.p[0][3] = C.taaValid ? 1.0f : 0.0f;
+            u.p[1][0] = jitter[0], u.p[1][1] = jitter[1], u.p[1][2] = C.prevJitter[0], u.p[1][3] = C.prevJitter[1];
+            const TextureId next = C.taa[C.taaRead ^ 1];
+            imagePass(next, w, h, hdr, C.taa[C.taaRead], u, 5, false);
+            C.taaRead ^= 1;
+            C.taaValid = true;
+            // back into the image (Unity's linear sharpness -> stops (0 .. 2.5) -> 2^-stops)
+            const float s = p.taa.sharpening;
+            u.p[0][0] = s > 0 ? powf(2, -(1 - (s < 1 ? s : 1)) * 2.5f) : 0;
+            imagePass(hdr, w, h, next, 0, u, 6, false);
+        }
+    }
+    memcpy(C.prevViewProj, u.viewProj, sizeof C.prevViewProj);
+    C.prevJitter[0] = taa ? jitter[0] : 0, C.prevJitter[1] = taa ? jitter[1] : 0;
+    endProbePasses();
+}
 
 TextureId createProbeMap(int size) {
     int s = size < 64 ? 64 : size > 512 ? 512 : size;

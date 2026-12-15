@@ -58,6 +58,9 @@ Nintendo Switch homebrew kit (libnx + deko3d) shared by TypeScript engines' Swit
   Only mesh_fsh declares the Frame tail after `lights` (shadow matrix / params) and Draw's `extra`: the other
   shaders stop before them (a shorter block over the same buffer). Shadow pass / postProcess state is undone
   through `bind2D()` too (postProcess also rebinds the caller's target, remembered by beginTarget in `g_target`).
+  `imagePasses` (image_fsh.glsl, mode in `zParams.w`) ping-pongs through copies of the HDR image owned by `g_image`
+  (one SSR and one TAA history: one camera) and leaves the result in the caller's image; call it after the camera's
+  draws and before `postProcess`. With TAA the caller jitters `View3D::projection` itself.
   Textures created during a frame write their descriptor into that frame's command list (`markDescriptor`).
   Directional shadow cascades (`Shadow3D::cascades`, smallest first) share one map: the shader takes the first one
   holding the point and clamps its filter taps to that cascade's rect; `FrameUbo` and `PostUbo` (fog) both carry them.
