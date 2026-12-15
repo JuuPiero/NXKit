@@ -34,6 +34,12 @@ Touch touch(int i);
 // Keeps going until changed; controllers connected later get it too. 0, 0 stops.
 void vibrate(float low, float high);
 
+// motion of the player's controller (the console itself in handheld mode): acceleration in g and rotation rate in rad/s,
+// the averages of the samples since the last update; axes x right, y up the screen / away when it lies flat, z out of the
+// screen (flat, at rest: acceleration 0, 0, -1). False while off or without a sensor. Dual Joy-Con: the right one.
+void enableMotion(bool on);
+bool motion(float acceleration[3], float rate[3]);
+
 // tests: from frame `from` to `to` (inclusive) the given buttons are held / a touch at x, y;
 // replaces the hardware while any range is set
 void addReplay(int from, int to, uint32_t buttons, float touchX = -1, float touchY = -1);

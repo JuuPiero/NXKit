@@ -41,6 +41,50 @@ bool g_rumbleInit = false;
 float g_low = 0, g_high = 0;
 uint32_t g_rumbleStyles = 0;  // the styles connected when the values were last sent
 
+// six-axis sensors by controller style (like the motors)
+struct SixAxis {
+    HidNpadIdType id;
+    HidNpadStyleTag style;
+    int count, use;  // handles of the style, the one read
+    HidSixAxisSensorHandle handles[2];
+    bool ok;
+    u64 last;        // sampling number read last
+};
+SixAxis g_sixAxis[] = {
+    {HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld, 1, 0, {}, false, 0},
+    {HidNpadIdType_No1, HidNpadStyleTag_NpadFullKey, 1, 0, {}, false, 0},
+    {HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual, 2, 1, {}, false, 0},
+    {HidNpadIdType_No1, HidNpadStyleTag_NpadJoyLeft, 1, 0, {}, false, 0},
+    {HidNpadIdType_No1, HidNpadStyleTag_NpadJoyRight, 1, 0, {}, false, 0},
+};
+bool g_motionOn = false, g_motionInit = false, g_motionOk = false;
+float g_acc[3] = {}, g_rate[3] = {};
+
+void readMotion() {
+    g_motionOk = false;
+    for (SixAxis& s : g_sixAxis) {
+        if (!s.ok || !(hidGetNpadStyleSet(s.id) & s.style)) continue;
+        HidSixAxisSensorState st[16] = {};
+        const size_t n = hidGetSixAxisSensorStates(s.handles[s.use], st, 16);  // newest first
+        if (!n) continue;
+        float a[3] = {}, w[3] = {};
+        int used = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (i && st[i].sampling_number <= s.last) break;  // (no new sample: the newest one again)
+            a[0] += st[i].acceleration.x; a[1] += st[i].acceleration.y; a[2] += st[i].acceleration.z;
+            w[0] += st[i].angular_velocity.x; w[1] += st[i].angular_velocity.y; w[2] += st[i].angular_velocity.z;
+            used++;
+        }
+        s.last = st[0].sampling_number;
+        for (int k = 0; k < 3; k++) {
+            g_acc[k] = a[k] / (float)used;
+            g_rate[k] = w[k] / (float)used * 6.2831853f;  // turns per second
+        }
+        g_motionOk = true;
+        return;
+    }
+}
+
 uint32_t connectedStyles() {
     return hidGetNpadStyleSet(HidNpadIdType_No1) | hidGetNpadStyleSet(HidNpadIdType_Handheld);
 }
@@ -70,6 +114,7 @@ void init() {
 void update() {
     g_frame++;
     g_prev = g_held;
+    if (g_motionOn) readMotion();
     if ((g_low > 0 || g_high > 0) && connectedStyles() != g_rumbleStyles) sendRumble();  // a controller came or left
     if (!g_replay.empty()) {
         g_held = 0;
@@ -116,6 +161,30 @@ void vibrate(float low, float high) {
     g_low = low;
     g_high = high;
     sendRumble();
+}
+
+void enableMotion(bool on) {
+    if (on == g_motionOn) return;
+    g_motionOn = on;
+    if (!g_motionInit) {
+        g_motionInit = true;
+        for (SixAxis& s : g_sixAxis) s.ok = R_SUCCEEDED(hidGetSixAxisSensorHandles(s.handles, s.count, s.id, s.style));
+    }
+    for (SixAxis& s : g_sixAxis) {
+        if (!s.ok) continue;
+        if (on) hidStartSixAxisSensor(s.handles[s.use]);
+        else hidStopSixAxisSensor(s.handles[s.use]);
+    }
+    if (on) readMotion();
+    else g_motionOk = false;
+}
+
+bool motion(float a[3], float w[3]) {
+    for (int k = 0; k < 3; k++) {
+        a[k] = g_acc[k];
+        w[k] = g_rate[k];
+    }
+    return g_motionOk;
 }
 
 int touchCount() { return g_touchCount; }
