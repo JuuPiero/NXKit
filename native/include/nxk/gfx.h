@@ -72,6 +72,17 @@ SpriteShaderId createSpriteShader(const void* code, uint32_t size);
 // the shader of the following draws (0 = built-in) with its block data (copied, at most 4096 bytes) and the textures
 // of bindings 1..; every call starts a new batch
 void setSpriteShader(SpriteShaderId shader, const void* data = nullptr, uint32_t bytes = 0, const TextureId* textures = nullptr, int textureCount = 0);
+// triangles whose quads each show their own sprite of the texture (tile maps drawn with an app shader): the app
+// fragment shader also gets location 4 = the vertex's frame. Drawn at once (not batched); ignored without an app shader
+struct VertexFramed {
+    float x, y;
+    float u, v;        // 0..1 over the quad's sprite (the app's convention)
+    uint32_t color;    // bytes R, G, B, A (passed as is)
+    float frame[4];    // the sprite in the texture: x, y of its top-left corner, width, height (0..1, v down)
+};
+static_assert(sizeof(VertexFramed) == 36, "vertex layout");
+void drawFramed(const VertexFramed* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount,
+                TextureId texture, Blend blend, uint8_t colorMask = 0xF);
 
 // test screenshots: the screen as presented by the next endFrame, saved as a 24-bit BMP
 void requestScreenshot(const char* path);

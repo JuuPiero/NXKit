@@ -17,7 +17,8 @@ native/include/nxk/   header C++
   platform.h   thời gian, log (svcOutputDebugString + file), đọc / ghi file
   gfx.h        2D trên deko3d: texture RGBA8, render texture, tam giác theo lô (blend mode, scissor,
                stencil mask), fragment shader của app (createSpriteShader từ byte của uam, setSpriteShader: một
-               block uniform std140 + tối đa 7 texture, đầu vào uv / màu / vị trí trên target), đọc framebuffer ra
+               block uniform std140 + tối đa 7 texture, đầu vào uv / màu / vị trí trên target; drawFramed: tam giác có thêm
+               khung uv theo đỉnh — VertexFramed, spritef_vsh — cho nhiều ô texture trong một lần vẽ), đọc framebuffer ra
                BMP (ảnh chụp cho test)
   gfx3d.h      3D trong frame của gfx.h: mesh tĩnh trên GPU (vị trí, pháp tuyến, uv) và mesh động (createDynamicMesh /
                updateMesh: một bản đỉnh cho mỗi frame đang bay, cho skinning trên CPU), tam giác có màu theo đỉnh vẽ thẳng từ

@@ -27,6 +27,8 @@ extern const uint32_t nxk_shader_mesh_fsh_size;
 extern const uint8_t nxk_shader_meshc_vsh[];
 extern const uint8_t nxk_shader_spritec_vsh[];
 extern const uint32_t nxk_shader_spritec_vsh_size;
+extern const uint8_t nxk_shader_spritef_vsh[];
+extern const uint32_t nxk_shader_spritef_vsh_size;
 extern const uint32_t nxk_shader_meshc_vsh_size;
 extern const uint8_t nxk_shader_sky_vsh[];
 extern const uint32_t nxk_shader_sky_vsh_size;
@@ -104,7 +106,7 @@ DkMemBlock g_fbMem = nullptr, g_dsMem = nullptr;
 DkImage g_fb[kFrames];
 DkImage g_ds;
 DkMemBlock g_codeMem = nullptr;
-DkShader g_vsh, g_fsh, g_spritecVsh;
+DkShader g_vsh, g_fsh, g_spritecVsh, g_spritefVsh;
 std::vector<SpriteShader> g_spriteShaders;  // index = id - 1
 SpriteShaderUse g_spriteUse;                 // what the current state's shader draws with
 uint32_t g_spriteSerial = 0;
@@ -329,16 +331,15 @@ void bindStencil() {
     dkCmdBufSetStencil(g_cmd, DkFace_FrontAndBack, 0xFF, g_stencilRef, 0xFF);
 }
 
-void flush() {
-    uint32_t count = g_idxUsed - g_batchIndex;
-    if (count == 0) return;
+// the pipeline state of g_state (framed: drawFramed's vertex shader, always rebound)
+void bindState(bool framed) {
     const State& s = g_state;
-    if (!g_boundValid || s.shader != g_bound.shader) {
+    if (framed || !g_boundValid || s.shader != g_bound.shader) {
         // app shader: its program, block and textures (the serial changes with every setSpriteShader)
         const bool custom = s.shader && g_spriteUse.id && g_spriteUse.id <= g_spriteShaders.size();
         const bool wasCustom = g_boundValid && g_bound.shader;
         if (custom) {
-            DkShader const* shaders[] = {&g_spritecVsh, &g_spriteShaders[g_spriteUse.id - 1].shader};
+            DkShader const* shaders[] = {framed ? &g_spritefVsh : &g_spritecVsh, &g_spriteShaders[g_spriteUse.id - 1].shader};
             dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
             DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_spriteUbo);
             dkCmdBufBindUniformBuffer(g_cmd, DkStage_Fragment, 1, ubo, kSpriteShaderData);
@@ -373,6 +374,12 @@ void flush() {
     }
     g_bound = s;
     g_boundValid = true;
+}
+
+void flush() {
+    uint32_t count = g_idxUsed - g_batchIndex;
+    if (count == 0) return;
+    bindState(false);
     dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, count, 1, g_batchIndex, (int32_t)g_batchVertex, 0);
     g_stats.drawCalls++;
     g_batchIndex = g_idxUsed;
@@ -476,6 +483,7 @@ bool init(const Config& c) {
     load(&g_meshFsh, nxk_shader_mesh_fsh, nxk_shader_mesh_fsh_size);
     load(&g_meshcVsh, nxk_shader_meshc_vsh, nxk_shader_meshc_vsh_size);
     load(&g_spritecVsh, nxk_shader_spritec_vsh, nxk_shader_spritec_vsh_size);
+    load(&g_spritefVsh, nxk_shader_spritef_vsh, nxk_shader_spritef_vsh_size);
     load(&g_skyVsh, nxk_shader_sky_vsh, nxk_shader_sky_vsh_size);
     load(&g_skyFsh, nxk_shader_sky_fsh, nxk_shader_sky_fsh_size);
     load(&g_shadowVsh, nxk_shader_shadow_vsh, nxk_shader_shadow_vsh_size);
@@ -812,6 +820,48 @@ void draw(const Vertex* vertices, uint32_t vertexCount, const uint16_t* indices,
     g_idxUsed += indexCount;
     g_stats.vertices += vertexCount;
     g_stats.indices += indexCount;
+}
+
+void drawFramed(const VertexFramed* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount,
+                TextureId texture, Blend blend, uint8_t colorMask) {
+    if (!g_inFrame || g_in3D || g_inShadow || !vertices || !indices || vertexCount == 0 || indexCount == 0) return;
+    if (!g_curShader || !g_spriteUse.id || g_spriteUse.id > g_spriteShaders.size()) return;  // app programs only
+    flush();
+    // the 2D stream's space: whole Vertex slots (like drawColored)
+    const uint32_t slots = (vertexCount * (uint32_t)sizeof(VertexFramed) + sizeof(Vertex) - 1) / sizeof(Vertex);
+    if (g_vtxUsed + slots > g_vtxCap || g_idxUsed + indexCount > g_idxCap) return;  // stream full: dropped
+    g_state = State{texture, blend, colorMask, g_cutoff, g_curShader};
+    bindState(true);
+    DkVtxAttribState attribs[4] = {};
+    attribs[0].bufferId = 0; attribs[0].offset = 0; attribs[0].size = DkVtxAttribSize_2x32; attribs[0].type = DkVtxAttribType_Float;
+    attribs[1].bufferId = 0; attribs[1].offset = 8; attribs[1].size = DkVtxAttribSize_2x32; attribs[1].type = DkVtxAttribType_Float;
+    attribs[2].bufferId = 0; attribs[2].offset = 16; attribs[2].size = DkVtxAttribSize_4x8; attribs[2].type = DkVtxAttribType_Unorm;
+    attribs[3].bufferId = 0; attribs[3].offset = 20; attribs[3].size = DkVtxAttribSize_4x32; attribs[3].type = DkVtxAttribType_Float;
+    dkCmdBufBindVtxAttribState(g_cmd, attribs, 4);
+    DkVtxBufferState vbs = {sizeof(VertexFramed), 0};
+    dkCmdBufBindVtxBufferState(g_cmd, &vbs, 1);
+    const uint32_t vtxOff = g_vtxUsed * (uint32_t)sizeof(Vertex);
+    memcpy(g_vtx + g_vtxUsed, vertices, vertexCount * sizeof(VertexFramed));
+    memcpy(g_idx + g_idxUsed, indices, indexCount * sizeof(uint16_t));
+    dkCmdBufBindVtxBuffer(g_cmd, 0, g_streamGpu + vtxOff, vertexCount * (uint32_t)sizeof(VertexFramed));
+    dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, indexCount, 1, g_idxUsed, 0, 0);
+    g_vtxUsed += slots;
+    g_idxUsed += indexCount;
+    g_batchVertex = g_vtxUsed;
+    g_batchIndex = g_idxUsed;
+    g_stats.drawCalls++;
+    g_stats.vertices += vertexCount;
+    g_stats.indices += indexCount;
+    // back to the 2D batches' vertex layout (the next batch rebinds its shaders)
+    attribs[0] = {}; attribs[1] = {}; attribs[2] = {};
+    attribs[0].bufferId = 0; attribs[0].offset = 0; attribs[0].size = DkVtxAttribSize_2x32; attribs[0].type = DkVtxAttribType_Float;
+    attribs[1].bufferId = 0; attribs[1].offset = 8; attribs[1].size = DkVtxAttribSize_2x32; attribs[1].type = DkVtxAttribType_Float;
+    attribs[2].bufferId = 0; attribs[2].offset = 16; attribs[2].size = DkVtxAttribSize_4x8; attribs[2].type = DkVtxAttribType_Unorm;
+    dkCmdBufBindVtxAttribState(g_cmd, attribs, 3);
+    vbs = {sizeof(Vertex), 0};
+    dkCmdBufBindVtxBufferState(g_cmd, &vbs, 1);
+    dkCmdBufBindVtxBuffer(g_cmd, 0, g_streamGpu, g_streamVtxBytes);
+    g_boundValid = false;
 }
 
 void endFrame() {
