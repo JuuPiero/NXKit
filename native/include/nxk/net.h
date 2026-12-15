@@ -1,6 +1,7 @@
 // NXKit - networking on libnx's BSD sockets: non-blocking TCP / UDP sockets, WebSocket connections
-// (RFC 6455 client + server: text / binary messages, fragments, ping / pong, close handshake; no TLS, no
-// extensions) and HTTP/1.1 requests (client, http:// only).
+// (RFC 6455 client + server: text / binary messages, fragments, ping / pong, close handshake; no extensions) and
+// HTTP/1.1 requests (client). wss:// and https:// go through the console's ssl service: TLS 1.2 (1.3 from firmware
+// 11.0.0), the server's certificate checked against the system's root certificates, the host name and the date.
 //
 // Nothing blocks and nothing runs on another thread: call `update()` of a WebSocket / WebSocketServer /
 // HttpRequest once per frame, then read what arrived. IPv4 only. The socket service starts on first use.
@@ -30,14 +31,16 @@ public:
     ~TcpSocket() { close(); }
     TcpSocket(const TcpSocket&) = delete;
     TcpSocket& operator=(const TcpSocket&) = delete;
-    TcpSocket(TcpSocket&& o) noexcept : fd_(o.fd_), connecting_(o.connecting_) {
+    TcpSocket(TcpSocket&& o) noexcept : fd_(o.fd_), tls_(o.tls_), connecting_(o.connecting_) {
         o.fd_ = -1;
+        o.tls_ = nullptr;
         o.connecting_ = false;
     }
     TcpSocket& operator=(TcpSocket&& o) noexcept;
 
-    // Starts a non-blocking connection; pollConnect tells when it is done.
-    bool connect(const char* host, uint16_t port);
+    // Starts a non-blocking connection; pollConnect tells when it is done (with `tls`: after the TLS handshake with
+    // `host`, whose certificate must be valid for that name).
+    bool connect(const char* host, uint16_t port, bool tls = false);
     // 1 = connected, 0 = still connecting, -1 = failed (lastError).
     int pollConnect();
     // Listens on addr ("" / "0.0.0.0" = every interface); port 0 picks a free one.
@@ -53,7 +56,11 @@ public:
     uint16_t localPort() const;
 
 private:
+    struct Tls;
+    int pollTls();
+
     int fd_ = -1;
+    Tls* tls_ = nullptr;
     bool connecting_ = false;
 };
 
@@ -86,7 +93,7 @@ public:
     WebSocket(const WebSocket&) = delete;
     WebSocket& operator=(const WebSocket&) = delete;
 
-    // Client: "ws://host[:port][/path]" (wss:// is refused: no TLS).
+    // Client: "ws://host[:port][/path]", "wss://..." = over TLS.
     bool connect(const char* url);
     // Moves bytes both ways, runs the handshake, answers pings, times out closes. Once per frame.
     void update();
@@ -128,7 +135,7 @@ private:
     uint16_t port_ = 0, closeCode_ = 0;
     State state_ = Closed;
     uint8_t partialOp_ = 0;
-    bool server_ = false, peerClosed_ = false;
+    bool server_ = false, peerClosed_ = false, tls_ = false;
 };
 
 class WebSocketServer {
@@ -149,7 +156,7 @@ private:
     std::vector<WebSocket*> pending_;
 };
 
-// One HTTP/1.1 request: `start`, then `update()` once per frame until `finished()`. http:// only,
+// One HTTP/1.1 request: `start`, then `update()` once per frame until `finished()`. http:// or https://,
 // `Connection: close`, bodies by Content-Length / chunked / until close, redirects followed (10 at most).
 class HttpRequest {
 public:

@@ -36,6 +36,10 @@ Nintendo Switch homebrew kit (libnx + deko3d) shared by TypeScript engines' Swit
   the guest exits: run it under `timeout`.
 - Networking in Eden needs `airplane_mode=false` in `[Services]` of `user/config/sdl2-config.ini` (otherwise
   `socket()` fails with ENOTCONN); guest 127.0.0.1 then reaches the host PC.
+- TLS (net.cpp `TcpSocket::pollTls`, libnx ssl): stock Eden answers 2123-0103 (NoSocket) to every TLS connection —
+  its `ISslConnection::SetSocketDescriptor` moves `socket` into the backend, so SetIoMode / DoHandshake see none. Tested
+  with an Eden linked against a copy of ssl.cpp passing `backend->SetSocket(socket)` (no change in the Eden source).
+  Eden also never verifies certificates and swaps the two arguments of SetOption: check both on a console.
 - audio.cpp: the mixing callback runs on the audio thread (prio 0x2B, any core): it must not call `platform::log`
   (not thread-safe) and must lock what the game thread changes.
 - In-guest read-back (`requestScreenshot`: dkCmdBufCopyImageToBuffer) works in Eden.

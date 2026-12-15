@@ -59,7 +59,8 @@ native/include/nxk/   header C++
   keyboard.h   bàn phím hệ thống (swkbd, chặn app đến khi đóng): chữ ban đầu, gợi ý, giới hạn, số, mật khẩu, nhiều dòng
   audio.h      xuất âm thanh: audout 48 kHz stereo s16, luồng riêng gọi hàm trộn của app cho từng buffer
   net.h        mạng (socket BSD của libnx): TCP / UDP không chặn, WebSocket (client + server), HTTP/1.1 client
-               (chỉ http:// / ws://), cập nhật mỗi frame bằng update()
+               (http / https, ws / wss: TLS qua dịch vụ ssl của máy, luôn kiểm tra chứng chỉ của server),
+               cập nhật mỗi frame bằng update()
   inflate.h    giải nén DEFLATE / zlib (không cần zlib của portlibs) và readPackedFile: đọc file "NXZ0" do
                tools/pack.ts nén lúc build (file không nén vẫn đọc được như thường)
 native/src/           phần cài đặt (biên dịch vào mọi app)

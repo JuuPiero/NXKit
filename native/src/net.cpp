@@ -1,4 +1,4 @@
-// NXKit - networking (see nxk/net.h): libnx BSD sockets, WebSocket (RFC 6455) and an HTTP/1.1 client.
+// NXKit - networking (see nxk/net.h): libnx BSD sockets (TLS: the ssl service), WebSocket (RFC 6455) and an HTTP/1.1 client.
 #include <nxk/net.h>
 #include <nxk/platform.h>
 #include <switch.h>
@@ -79,8 +79,10 @@ std::string trim(const std::string& s) {
     return s.substr(a, b - a);
 }
 
-// "scheme://host[:port][/path]" → parts (port defaults to `defPort`)
-bool splitUrl(const std::string& url, std::string& scheme, std::string& host, uint16_t& port, std::string& path, uint16_t defPort) {
+uint16_t defaultPort(const std::string& scheme) { return scheme == "https" || scheme == "wss" ? 443 : 80; }
+
+// "scheme://host[:port][/path]" → parts
+bool splitUrl(const std::string& url, std::string& scheme, std::string& host, uint16_t& port, std::string& path) {
     size_t s = url.find("://");
     if (s == std::string::npos) return false;
     scheme = lower(url.substr(0, s));
@@ -94,7 +96,7 @@ bool splitUrl(const std::string& url, std::string& scheme, std::string& host, ui
     size_t at = auth.rfind('@');
     if (at != std::string::npos) auth = auth.substr(at + 1);
     size_t colon = auth.rfind(':');
-    port = defPort;
+    port = defaultPort(scheme);
     if (colon != std::string::npos) {
         int p = atoi(auth.c_str() + colon + 1);
         if (p <= 0 || p > 65535) return false;
@@ -217,20 +219,105 @@ uint32_t localIp() {
 
 // ---------------------------------------------------------------- TCP
 
+// TLS of a client socket (libnx ssl service). The service works on its own duplicate of the socket
+// (DoNotCloseSocket: fd_ stays ours); every call returns at once (SslIoMode_NonBlocking)
+struct TcpSocket::Tls {
+    std::string host;
+    SslConnection conn = {};
+    bool started = false, done = false;
+    int dupFd = -1;  // a duplicate the service handed back (closed after the connection)
+    ~Tls() {
+        if (started) sslConnectionClose(&conn);
+        if (dupFd >= 0) ::close(dupFd);
+    }
+};
+
+namespace {
+constexpr Result kSslWouldBlock = MAKERESULT(123, 204);
+SslContext g_sslContext;
+int g_ssl = 0;  // 0 = not tried, 1 = up, -1 = failed
+
+void setSslError(const char* what, Result r) {
+    char line[96];
+    snprintf(line, sizeof line, "%s (%04d-%04d)", what, 2000 + (int)R_MODULE(r), (int)R_DESCRIPTION(r));
+    g_error = line;
+}
+
+bool initSsl() {
+    if (g_ssl) {
+        if (g_ssl < 0) g_error = "TLS is not available";
+        return g_ssl > 0;
+    }
+    Result r = sslInitialize(3);
+    if (R_SUCCEEDED(r)) r = sslCreateContext(&g_sslContext, hosversionAtLeast(11, 0, 0) ? SslVersion_TlsV12 | SslVersion_TlsV13 : SslVersion_TlsV12);
+    g_ssl = R_SUCCEEDED(r) ? 1 : -1;
+    if (g_ssl < 0) {
+        setSslError("the ssl service failed", r);
+        platform::log(g_error.c_str());
+    }
+    return g_ssl > 0;
+}
+}  // namespace
+
+// the TLS handshake of a connected socket: 1 = done, 0 = going on, -1 = failed
+int TcpSocket::pollTls() {
+    if (!tls_->started) {
+        if (!initSsl()) return -1;
+        Result r = sslContextCreateConnection(&g_sslContext, &tls_->conn);
+        if (R_FAILED(r)) {
+            setSslError("TLS connection failed", r);
+            return -1;
+        }
+        tls_->started = true;
+        r = sslConnectionSetOption(&tls_->conn, SslOptionType_DoNotCloseSocket, true);
+        if (R_SUCCEEDED(r)) {
+            errno = 0;
+            tls_->dupFd = socketSslConnectionSetSocketDescriptor(&tls_->conn, fd_);
+            if (tls_->dupFd < 0 && errno != ENOENT) {
+                setError("TLS socket failed", errno);
+                return -1;
+            }
+            if (tls_->dupFd == fd_) tls_->dupFd = -1;
+            r = sslConnectionSetHostName(&tls_->conn, tls_->host.c_str(), (u32)tls_->host.size());
+        }
+        if (R_SUCCEEDED(r)) r = sslConnectionSetVerifyOption(&tls_->conn, SslVerifyOption_PeerCa | SslVerifyOption_HostName | SslVerifyOption_DateCheck);
+        if (R_SUCCEEDED(r)) r = sslConnectionSetIoMode(&tls_->conn, SslIoMode_NonBlocking);
+        if (R_FAILED(r)) {
+            setSslError("TLS setup failed", r);
+            return -1;
+        }
+    }
+    const Result r = sslConnectionDoHandshake(&tls_->conn, nullptr, nullptr, nullptr, 0);
+    if (r == kSslWouldBlock) return 0;
+    if (R_FAILED(r)) {
+        const Result why = sslConnectionGetVerifyCertError(&tls_->conn);  // (a certificate that was refused)
+        setSslError(R_FAILED(why) ? "the server's certificate was refused" : "TLS handshake failed", R_FAILED(why) ? why : r);
+        return -1;
+    }
+    tls_->done = true;
+    return 1;
+}
+
 TcpSocket& TcpSocket::operator=(TcpSocket&& o) noexcept {
     if (this != &o) {
         close();
         fd_ = o.fd_;
+        tls_ = o.tls_;
         connecting_ = o.connecting_;
         o.fd_ = -1;
+        o.tls_ = nullptr;
         o.connecting_ = false;
     }
     return *this;
 }
 
-bool TcpSocket::connect(const char* host, uint16_t port) {
+bool TcpSocket::connect(const char* host, uint16_t port, bool tls) {
     close();
     if (!init()) return false;
+    if (tls && strlen(host ? host : "") > 254) {
+        setError("host name too long");
+        return false;
+    }
     uint32_t ip;
     if (!resolve(host, ip)) return false;
     fd_ = socket(AF_INET, SOCK_STREAM, 0);
@@ -248,12 +335,16 @@ bool TcpSocket::connect(const char* host, uint16_t port) {
         return false;
     }
     connecting_ = true;
+    if (tls) {
+        tls_ = new Tls();
+        tls_->host = host;
+    }
     return true;
 }
 
 int TcpSocket::pollConnect() {
     if (fd_ < 0) return -1;
-    if (!connecting_) return 1;
+    if (!connecting_) return tls_ && !tls_->done ? pollTls() : 1;
     pollfd p;
     p.fd = fd_;
     p.events = POLLOUT;
@@ -272,7 +363,7 @@ int TcpSocket::pollConnect() {
         return -1;
     }
     connecting_ = false;
-    return 1;
+    return tls_ ? pollTls() : 1;
 }
 
 bool TcpSocket::listen(const char* addr, uint16_t port, int backlog) {
@@ -316,6 +407,17 @@ bool TcpSocket::accept(TcpSocket& out, uint32_t* fromIp) {
 int TcpSocket::send(const uint8_t* p, int n) {
     if (fd_ < 0) return -1;
     if (n <= 0 || connecting_) return 0;
+    if (tls_) {
+        if (!tls_->done) return 0;
+        u32 sent = 0;
+        const Result rc = sslConnectionWrite(&tls_->conn, p, (u32)(n > 16384 ? 16384 : n), &sent);  // (one TLS record)
+        if (rc == kSslWouldBlock) return 0;
+        if (R_FAILED(rc)) {
+            setSslError("TLS send failed", rc);
+            return -1;
+        }
+        return (int)sent;
+    }
     ssize_t r = ::send(fd_, p, (size_t)n, 0);
     if (r < 0) {
         if (wouldBlock(errno)) return 0;
@@ -328,6 +430,17 @@ int TcpSocket::send(const uint8_t* p, int n) {
 int TcpSocket::recv(uint8_t* p, int n) {
     if (fd_ < 0) return -1;
     if (connecting_) return 0;
+    if (tls_) {
+        if (!tls_->done) return 0;
+        u32 got = 0;
+        const Result rc = sslConnectionRead(&tls_->conn, p, (u32)n, &got);
+        if (rc == kSslWouldBlock) return 0;
+        if (R_FAILED(rc)) {
+            setSslError("TLS receive failed", rc);
+            return -1;
+        }
+        return got ? (int)got : -1;  // 0 = closed by the peer
+    }
     ssize_t r = ::recv(fd_, p, (size_t)n, 0);
     if (r == 0) return -1;  // orderly shutdown by the peer
     if (r < 0) {
@@ -339,6 +452,8 @@ int TcpSocket::recv(uint8_t* p, int n) {
 }
 
 void TcpSocket::close() {
+    delete tls_;
+    tls_ = nullptr;
     if (fd_ >= 0) ::close(fd_);
     fd_ = -1;
     connecting_ = false;
@@ -416,19 +531,16 @@ bool WebSocket::connect(const char* url) {
     server_ = false;
     peerClosed_ = false;
     std::string scheme;
-    if (!splitUrl(url ? url : "", scheme, host_, port_, path_, 80)) {
+    if (!splitUrl(url ? url : "", scheme, host_, port_, path_)) {
         fail("invalid WebSocket URL");
         return false;
     }
-    if (scheme == "wss") {
-        fail("wss:// needs TLS (not available)");
+    tls_ = scheme == "wss";
+    if (!tls_ && scheme != "ws") {
+        fail("the URL scheme must be ws:// or wss://");
         return false;
     }
-    if (scheme != "ws") {
-        fail("the URL scheme must be ws://");
-        return false;
-    }
-    if (!sock_.connect(host_.c_str(), port_)) {
+    if (!sock_.connect(host_.c_str(), port_, tls_)) {
         fail(lastError());
         return false;
     }
@@ -665,7 +777,7 @@ void WebSocket::update() {
             return;
         }
         if (r == 0) return;
-        std::string req = "GET " + path_ + " HTTP/1.1\r\nHost: " + host_ + (port_ != 80 ? ":" + std::to_string(port_) : std::string()) +
+        std::string req = "GET " + path_ + " HTTP/1.1\r\nHost: " + host_ + (port_ != (tls_ ? 443 : 80) ? ":" + std::to_string(port_) : std::string()) +
                           "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key_ + "\r\nSec-WebSocket-Version: 13\r\n\r\n";
         out_.insert(out_.end(), req.begin(), req.end());
         state_ = Handshake;
@@ -795,20 +907,16 @@ bool HttpRequest::begin(const std::string& url) {
     url_ = url;
     std::string scheme, host, path;
     uint16_t port = 80;
-    if (!splitUrl(url, scheme, host, port, path, 80)) {
+    if (!splitUrl(url, scheme, host, port, path)) {
         fail("invalid URL");
         return false;
     }
-    if (scheme == "https") {
-        fail("https:// needs TLS (not available)");
-        return false;
-    }
-    if (scheme != "http") {
-        fail("the URL scheme must be http://");
+    if (scheme != "http" && scheme != "https") {
+        fail("the URL scheme must be http:// or https://");
         return false;
     }
     sock_.close();
-    if (!sock_.connect(host.c_str(), port)) {
+    if (!sock_.connect(host.c_str(), port, scheme == "https")) {
         fail(lastError());
         return false;
     }
@@ -822,7 +930,7 @@ bool HttpRequest::begin(const std::string& url) {
     headDone_ = chunked_ = false;
     contentLength_ = -1;
     noBody_ = method_ == "HEAD";
-    std::string req = method_ + " " + path + " HTTP/1.1\r\nHost: " + host + (port != 80 ? ":" + std::to_string(port) : std::string()) + "\r\n";
+    std::string req = method_ + " " + path + " HTTP/1.1\r\nHost: " + host + (port != defaultPort(scheme) ? ":" + std::to_string(port) : std::string()) + "\r\n";
     bool hasLength = false, hasAgent = false;
     for (const auto& kv : reqHeaders_) {
         std::string n = lower(kv.first);
@@ -955,12 +1063,13 @@ void HttpRequest::update() {
             return;
         }
         std::string loc = header("location");
+        std::string scheme, host, path;
+        uint16_t port = 80;
+        splitUrl(url_, scheme, host, port, path);
         if (loc.find("://") == std::string::npos) {
-            std::string scheme, host, path;
-            uint16_t port = 80;
-            splitUrl(url_, scheme, host, port, path, 80);
-            std::string origin = scheme + "://" + host + (port != 80 ? ":" + std::to_string(port) : std::string());
-            if (!loc.empty() && loc[0] == '/') loc = origin + loc;
+            std::string origin = scheme + "://" + host + (port != defaultPort(scheme) ? ":" + std::to_string(port) : std::string());
+            if (loc.compare(0, 2, "//") == 0) loc = scheme + ":" + loc;
+            else if (!loc.empty() && loc[0] == '/') loc = origin + loc;
             else loc = origin + path.substr(0, path.rfind('/') + 1) + loc;
         }
         if (status_ == 303 || ((status_ == 301 || status_ == 302) && method_ == "POST")) {
@@ -972,6 +1081,15 @@ void HttpRequest::update() {
                 else i++;
             }
         }
+        // credentials don't follow to another origin (like browsers)
+        std::string scheme2, host2, path2;
+        uint16_t port2 = 80;
+        if (splitUrl(loc, scheme2, host2, port2, path2) && (scheme2 != scheme || lower(host2) != lower(host) || port2 != port))
+            for (size_t i = 0; i < reqHeaders_.size();) {
+                std::string n = lower(reqHeaders_[i].first);
+                if (n == "authorization" || n == "cookie" || n == "proxy-authorization") reqHeaders_.erase(reqHeaders_.begin() + (long)i);
+                else i++;
+            }
         begin(loc);
         return;
     }
