@@ -43,6 +43,8 @@ native/include/nxk/   header C++
                reflection probe (createProbeMap: atlas RGBA16F = panorama + 4 mức mờ theo độ nhám + mức irradiance;
                app vẽ 6 mặt bằng probeFaceView rồi probeStoreFace, cuối cùng probeFilter; View3D::probes, Draw3D::probe /
                probe2 / probeWeight: box projection, trộn hai probe hoặc probe với sky);
+               probeStoreCube / probeStorePanorama: nạp cubemap hoặc panorama có sẵn vào probe map, dùng được cho
+               View3D::environmentMap (ánh sáng của trời); texture cube (createCubeTexture), half float, mipmap, 4x aniso;
                vẽ từng phần mesh (IndexRange: drawMeshRanges / drawShadowCasterRanges vẽ nhiều đoạn index với một lần
                đặt vật liệu — static batching); ma trận lật gương (định thức âm) tự đảo mặt trước
   input.h      nút / cần analog / cảm ứng, input kịch bản (addReplay), rung HD (vibrate: dải trầm / dải cao, giữ đến khi

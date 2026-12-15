@@ -64,7 +64,8 @@ void main() {
     vec3 d = cameraPos.w > 0.5 ? cameraDir.xyz : normalize(p.xyz / p.w - cameraPos.xyz);
     vec3 c;
     if (ambientGround.w > 0.5) {
-        c = toLinear(texture(envTex, panoUv(d)).rgb);
+        c = texture(envTex, panoUv(d)).rgb;
+        if (ambientGround.w < 1.5) c = toLinear(c);  // (2 = a linear HDR panorama)
     } else if (d.y >= 0.0) {
         c = mix(skyHorizon.rgb, skyTop.rgb, pow(d.y, 0.6));
     } else {

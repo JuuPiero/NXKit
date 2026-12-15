@@ -23,6 +23,7 @@ layout (binding = 4) uniform sampler2D depthTex;     // fog: the HDR image's dep
 layout (binding = 5) uniform sampler2DShadow shadowTex;  // fog: the main light's shadow map
 layout (binding = 6) uniform sampler2D lutTex;       // composite: grading LUT strip (OutputTransform::lut)
 
+layout (binding = 7) uniform samplerCube cubeTex;     // 24: a cube map to store as a probe's panorama
 layout (std140, binding = 0) uniform Post {
     vec4 texel;         // 1 / source size xy, z = mode
     vec4 bloomParams;   // threshold, knee (absolute), clamp, scatter
@@ -58,7 +59,7 @@ layout (std140, binding = 0) uniform Post {
     vec4 bokeh;          // blades, rotation, curvature
     vec4 motion;         // intensity, clamp, samples
     vec4 panini;         // view extents, distance, crop scale
-    vec4 probeInfo;      // probe passes: target level
+    vec4 probeInfo;      // probe passes: target level, cube level (24) / linear source (25), source texels per texel (25)
 };
 
 // clip y up = texture row 0 (render targets): uv (0, 0) = top left
@@ -226,6 +227,7 @@ vec3 probeLevel(sampler2D t, vec2 uv, float k) {
     return mix(textureLod(t, vec2((w - 0.5) / W, y), 0.0).rgb, textureLod(t, vec2(0.5 / W, y), 0.0).rgb, f);
 }
 vec4 probePass(int mode) {
+    if (mode == 24) return vec4(textureLod(cubeTex, probePanoDir(vUv), probeInfo.y).rgb, 1.0);
     if (mode == 21) {
         // viewProj = the face's projection x rotation: the panorama texels the face covers
         vec4 c = viewProj * vec4(probePanoDir(vUv), 0.0);
@@ -233,6 +235,19 @@ vec4 probePass(int mode) {
         vec2 ndc = c.xy / c.w;
         if (abs(ndc.x) > 1.001 || abs(ndc.y) > 1.001) discard;
         return vec4(textureLod(srcTex, vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5), 0.0).rgb, 1.0);
+    }
+    if (mode == 25) {
+        // an equirectangular image resampled: a grid of taps covers the texels under this one
+        vec2 px = 1.0 / vec2(textureSize(srcTex, 0));
+        float n = clamp(ceil(probeInfo.z), 1.0, 8.0);
+        vec3 sum = vec3(0.0);
+        for (float j = 0.5; j < n; j += 1.0)
+            for (float i = 0.5; i < n; i += 1.0) {
+                vec2 o = (vec2(i, j) / n - 0.5) * max(probeInfo.z, 0.0);
+                vec3 c = textureLod(srcTex, vec2(fract(vUv.x + o.x * px.x), vUv.y + o.y * px.y), 0.0).rgb;
+                sum += probeInfo.y > 0.5 ? c : toLinear(c);
+            }
+        return vec4(min(sum / (n * n), vec3(60000.0)), 1.0);
     }
     float k = probeInfo.x;
     float W = float(textureSize(srcTex, 0).x);

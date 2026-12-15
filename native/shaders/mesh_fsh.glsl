@@ -77,14 +77,6 @@ vec2 panoUv(vec3 d) { return vec2(atan(d.x, -d.z) / (2.0 * PI) + 0.5, acos(clamp
 
 vec3 hemisphere(vec3 n) { return mix(ambientGround.rgb, ambientSky.rgb, n.y * 0.5 + 0.5); }
 
-// radiance seen along direction d by a surface of this roughness (no prefiltered levels: blurred towards the ambient)
-vec3 environment(vec3 d, float rough) {
-    vec3 amb = hemisphere(d) / PI;
-    if (ambientGround.w < 0.5) return amb;
-    vec3 e = toLinear(texture(envTex, panoUv(d)).rgb) * ambientSky.w;
-    return mix(e, amb, clamp(rough * 1.2, 0.0, 1.0));
-}
-
 // reflection probe maps (gfx3d.h createProbeMap): level k of an atlas of width W = rect (0, W (1 - 2^-k), W / 2^k,
 // W / 2^(k + 1)); 0 = the panorama, 1..4 blurred, 5 = irradiance / pi
 const float PROBE_LEVELS = 6.0;
@@ -107,6 +99,20 @@ vec3 probeRadiance(sampler2D t, float W, vec3 d, float rough) {
     vec3 c = probeLevel(t, W, uv, k);
     return f > 0.0 ? mix(c, probeLevel(t, W, uv, k + 1.0), f) : c;
 }
+// the sky's radiance along direction d for this roughness: its filtered map (cameraDir.w = the map's width), else the
+// panorama blurred towards the ambient colors
+vec3 environment(vec3 d, float rough) {
+    if (cameraDir.w > 0.5) return probeRadiance(envTex, cameraDir.w, d, rough) * ambientSky.w;
+    vec3 amb = hemisphere(d) / PI;
+    if (ambientGround.w < 0.5) return amb;
+    vec3 e = texture(envTex, panoUv(d)).rgb;
+    if (ambientGround.w < 1.5) e = toLinear(e);
+    return mix(e * ambientSky.w, amb, clamp(rough * 1.2, 0.0, 1.0));
+}
+// the sky's ambient light on a surface facing n (irradiance / pi)
+vec3 skyIrradiance(vec3 n) {
+    return cameraDir.w > 0.5 ? probeLevel(envTex, cameraDir.w, panoUv(n), PROBE_LEVELS - 1.0) * ambientSky.w : hemisphere(n) / PI;
+}
 // Unity's Box Projection: the reflected point on the box walls, seen from the capture position
 vec3 probeDir(int i, vec3 R) {
     if (probeMin[i].w < 0.5) return R;
@@ -128,13 +134,19 @@ float visibility(float NdL, float NdV, float a) {
 }
 vec3 fresnel(vec3 f0, float VdH) { return f0 + (1.0 - f0) * pow(1.0 - VdH, 5.0); }
 // split-sum environment BRDF, analytic fit (Karis)
-vec3 envBRDF(vec3 f0, float rough, float NdV) {
+vec2 envDfg(float rough, float NdV) {
     const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
     const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
     vec4 r = rough * c0 + c1;
     float a004 = min(r.x * r.x, exp2(-9.28 * NdV)) * r.x + r.y;
-    vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
-    return f0 * ab.x + ab.y;
+    return vec2(-1.04, 1.04) * a004 + r.zw;
+}
+// light scattered once / several times between the microfacets (Fdez-Aguera, three.js computeMultiscattering)
+void scattering(vec2 ab, vec3 f0, out vec3 single, out vec3 multi) {
+    single = f0 * ab.x + ab.y;
+    float ems = 1.0 - (ab.x + ab.y);
+    vec3 favg = f0 + (1.0 - f0) * 0.047619;
+    multi = single * favg / (1.0 - ems * favg) * ems;
 }
 
 vec3 outputTransform(vec3 c) {
@@ -243,11 +255,16 @@ vec3 gLightmap = vec3(-1.0);
 // of the indirect light (Lambert + GGX for every light, the shadow of one, hemisphere ambient, environment reflection)
 vec3 shadeAO(vec3 baseRgb, vec3 N, float metallic, float roughness, float ao) {
     vec3 V = cameraPos.w > 0.5 ? -cameraDir.xyz : normalize(cameraPos.xyz - vWorld);
-    float rough = clamp(roughness, 0.04, 1.0);
+    // curved surfaces smaller than a pixel: rougher (three.js geometryRoughness)
+    vec3 gn = normalize(vNormal);
+    vec3 dn = max(abs(dFdx(gn)), abs(dFdy(gn)));
+    float rough = min(max(roughness, 0.045) + max(max(dn.x, dn.y), dn.z), 1.0);
     float a = rough * rough;
     vec3 diffuse = baseRgb * (1.0 - metallic);
     vec3 f0 = mix(vec3(0.04), baseRgb, metallic);
     float NdV = max(dot(N, V), 1e-4);
+    vec2 ab = envDfg(rough, NdV);
+    vec3 energy = 1.0 + f0 * (1.0 / (ab.x + ab.y) - 1.0);  // multiple scattering of the lights' lobe
     vec3 direct = vec3(0.0);
     int n = int(counts.x);
     int shadowLight = extra.x > 0.5 ? int(shadowParams.x) : -1;
@@ -283,7 +300,8 @@ vec3 shadeAO(vec3 baseRgb, vec3 N, float metallic, float roughness, float ao) {
         float NdH = max(dot(N, H), 0.0), VdH = max(dot(V, H), 0.0);
         vec3 F = fresnel(f0, VdH);
         // URP on half-precision platforms (Switch, mobile) clamps its specular term to 100 (light units without pi)
-        direct += radiance * (diffuse / PI + F * (min(ggx(NdH, a) * visibility(NdL, NdV, a), 100.0 / PI) * (1.0 - extra.z)));
+        vec3 Fd = fresnel(vec3(0.04), VdH);
+        direct += radiance * (diffuse / PI * (1.0 - Fd) + F * energy * (min(ggx(NdH, a) * visibility(NdL, NdV, a), 100.0 / PI) * (1.0 - extra.z)));
     }
     vec3 R = reflect(-V, N);
     // indirect light: the sky (hemisphere + environment) or the draw's reflection probes
@@ -300,18 +318,25 @@ vec3 shadeAO(vec3 baseRgb, vec3 N, float metallic, float roughness, float ao) {
                 irr2 = probeLevel(probeTex2, probePos[j].w, panoUv(N), PROBE_LEVELS - 1.0) * probeMax[j].w;
             } else {
                 env2 = environment(R, rough);
-                irr2 = hemisphere(N) / PI;
+                irr2 = skyIrradiance(N);
             }
             env = mix(env2, env, probe.z);
             irr = mix(irr2, irr, probe.z);
         }
     } else {
         env = environment(R, rough);
-        irr = hemisphere(N) / PI;
+        irr = skyIrradiance(N);
     }
-    vec3 ambient = gLightmap.x >= 0.0 ? gLightmap * diffuse : irr * diffuse;
-    vec3 spec = env * envBRDF(f0, rough, NdV) * (1.0 - extra.z);
-    return direct + (ambient + spec) * ao;
+    vec3 diffIrr = irr;
+    if (gLightmap.x >= 0.0) diffIrr = gLightmap, irr = vec3(0.0);  // a lightmap replaces the environment's diffuse
+    vec3 s0, m0, s1, m1;
+    scattering(ab, vec3(0.04), s0, m0);
+    scattering(ab, baseRgb, s1, m1);
+    vec3 ambient = diffIrr * diffuse * (1.0 - s0 - m0);
+    vec3 spec = (env * mix(s0, s1, metallic) + irr * mix(m0, m1, metallic)) * (1.0 - extra.z);
+    // specular occlusion (Lagarde, three.js computeSpecularOcclusion)
+    float so = ao >= 1.0 ? 1.0 : clamp(pow(NdV + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
+    return direct + ambient * ao + spec * so;
 }
 // the same without occlusion. Custom mesh programs (gfx3d.h createMeshShader: everything above the built-in material
 // section of this file + the app's code) call it too

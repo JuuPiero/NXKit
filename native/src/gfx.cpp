@@ -55,8 +55,13 @@ namespace {
 
 constexpr int kFrames = 2;
 constexpr uint32_t kMaxTextures = 4096;
-constexpr uint32_t kSamplers = 7;  // filter (2) x wrap (3), then the shadow-map compare sampler
+constexpr uint32_t kSamplers = 14;  // filter (2) x wrap (3), the shadow-map compare one, the cube maps' trilinear one, filter x wrap with mips
 constexpr uint32_t kShadowSampler = 6;
+constexpr uint32_t kCubeSampler = 7;
+constexpr uint32_t kMipSamplers = 8;
+// image descriptors: id = the image, id + kSrgbViews = the same image read as sRGB (RGBA8 images; others: the same)
+constexpr uint32_t kSrgbViews = kMaxTextures + 1;
+constexpr uint32_t kImageDescriptors = 2 * (kMaxTextures + 1);
 constexpr uint32_t kUboSize = DK_UNIFORM_BUF_ALIGNMENT;
 
 uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
@@ -72,6 +77,10 @@ struct Tex {
     bool render = false;
     bool depth = false;  // createShadowMap: the image is a depth buffer
     bool alias = false;  // a view of another texture's depth-stencil (owns no memory)
+    bool cube = false;   // createCubeTexture: 6 faces, `levels` mips
+    bool rgba8 = false;  // RGBA8_Unorm: has an sRGB view
+    bool half = false;   // RGBA16_Float: linear colors
+    uint8_t levels = 1, texelBytes = 4;
     Filter filter = Filter::Linear;
     Wrap wrap = Wrap::Clamp;
     uint32_t bytes = 0;
@@ -243,6 +252,7 @@ std::string g_shotPath;
 DkMemBlock g_shotMem = nullptr;
 
 uint32_t samplerIndex(Filter f, Wrap w) { return (uint32_t)f * 3 + (uint32_t)w; }
+uint32_t samplerOf(const Tex& t) { return t.cube ? kCubeSampler : samplerIndex(t.filter, t.wrap) + (t.levels > 1 ? kMipSamplers : 0); }
 
 DkMemBlock makeBlock(uint32_t size, uint32_t flags) {
     DkMemBlockMaker m;
@@ -286,13 +296,14 @@ bool makeImage(DkImage* img, DkMemBlock* mem, const DkImageLayout& layout) {
     return true;
 }
 
-void layoutFor(DkImageLayout* layout, int w, int h, DkImageFormat fmt, uint32_t flags) {
+void layoutFor(DkImageLayout* layout, int w, int h, DkImageFormat fmt, uint32_t flags, int levels = 1) {
     DkImageLayoutMaker m;
     dkImageLayoutMakerDefaults(&m, g_dev);
     m.flags = flags;
     m.format = fmt;
     m.dimensions[0] = (uint32_t)w;
     m.dimensions[1] = (uint32_t)h;
+    m.mipLevels = (uint32_t)levels;
     dkImageLayoutInitialize(layout, &m);
 }
 
@@ -312,15 +323,23 @@ void runNow(F&& record) {
 }
 
 void upload(Tex& t, const void* rgba) {
-    uint32_t bytes = (uint32_t)t.w * (uint32_t)t.h * 4;
+    uint32_t bytes = 0;
+    const auto side = [](int n, int l) { return (uint32_t)(n >> l > 0 ? n >> l : 1); };
+    for (int l = 0; l < t.levels; l++) bytes += side(t.w, l) * side(t.h, l) * t.texelBytes;
     DkMemBlock staging = makeBlock(bytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     memcpy(dkMemBlockGetCpuAddr(staging), rgba, bytes);
     runNow([&](DkCmdBuf cb) {
-        DkImageView view;
-        dkImageViewDefaults(&view, &t.image);
-        DkCopyBuf src = {dkMemBlockGetGpuAddr(staging), 0, 0};
-        DkImageRect rect = {0, 0, 0, (uint32_t)t.w, (uint32_t)t.h, 1};
-        dkCmdBufCopyBufferToImage(cb, &src, &view, &rect, 0);
+        DkGpuAddr at = dkMemBlockGetGpuAddr(staging);
+        for (int l = 0; l < t.levels; l++) {
+            const uint32_t w = side(t.w, l), h = side(t.h, l);
+            DkImageView view;
+            dkImageViewDefaults(&view, &t.image);
+            view.mipLevelOffset = (uint8_t)l;
+            DkCopyBuf src = {at, 0, 0};
+            DkImageRect rect = {0, 0, 0, w, h, 1};
+            dkCmdBufCopyBufferToImage(cb, &src, &view, &rect, 0);
+            at += (DkGpuAddr)w * h * t.texelBytes;
+        }
     });
     dkMemBlockDestroy(staging);
 }
@@ -342,6 +361,11 @@ void writeDescriptors() {
         DkImageDescriptor d;
         dkImageDescriptorInitialize(&d, &view, false, false);
         dkCmdBufPushData(g_cmd, base + (DkGpuAddr)id * sizeof(DkImageDescriptor), &d, sizeof d);
+        if (g_tex[id - 1].rgba8) {
+            view.format = DkImageFormat_RGBA8_Unorm_sRGB;
+            dkImageDescriptorInitialize(&d, &view, false, false);
+        }
+        dkCmdBufPushData(g_cmd, base + (DkGpuAddr)(id + kSrgbViews) * sizeof(DkImageDescriptor), &d, sizeof d);
     }
     g_dirtyDescriptors.clear();
     dkCmdBufBarrier(g_cmd, DkBarrier_None, DkInvalidateFlags_Descriptors);
@@ -408,7 +432,7 @@ void bindState(bool framed) {
                 TextureId id = g_spriteUse.textures[i];
                 if (!id || id > g_tex.size() || !g_tex[id - 1].used) id = g_white;
                 const Tex& t = g_tex[id - 1];
-                dkCmdBufBindTexture(g_cmd, DkStage_Fragment, (uint32_t)(i + 1), dkMakeTextureHandle(id, samplerIndex(t.filter, t.wrap)));
+                dkCmdBufBindTexture(g_cmd, DkStage_Fragment, (uint32_t)(i + 1), dkMakeTextureHandle(id, samplerOf(t)));
             }
         } else if (wasCustom || !g_boundValid) {
             DkShader const* shaders[] = {&g_vsh, &g_fsh};
@@ -419,7 +443,7 @@ void bindState(bool framed) {
     if (!g_boundValid || s.tex != g_bound.tex) {
         TextureId id = s.tex ? s.tex : g_white;
         const Tex& t = g_tex[id - 1];
-        dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 0, dkMakeTextureHandle(id, samplerIndex(t.filter, t.wrap)));
+        dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 0, dkMakeTextureHandle(id, samplerOf(t)));
     }
     {
         const Tex& t = g_tex[(s.tex ? s.tex : g_white) - 1];
@@ -564,7 +588,7 @@ bool init(const Config& c) {
     cm.cbAddMem = addCommandMemory;
     g_cmd = dkCmdBufCreate(&cm);
 
-    g_descMem = makeBlock((kMaxTextures + 1 + kSamplers) * sizeof(DkImageDescriptor), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    g_descMem = makeBlock((kImageDescriptors + kSamplers) * sizeof(DkImageDescriptor), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     g_uboMem = makeBlock(2 * kUboSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     g_spriteUbo = makeBlock(kSpriteShaderData, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     g_ubo3dMem = makeBlock(kFrameUboSize + kDrawUboSize + kShadowUboSize + kPostUboSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
@@ -576,7 +600,7 @@ bool init(const Config& c) {
     g_queue = dkQueueCreate(&qm);
 
     // samplers (written once, CPU side: nothing reads them yet)
-    DkSamplerDescriptor* sd = (DkSamplerDescriptor*)((uint8_t*)dkMemBlockGetCpuAddr(g_descMem) + (kMaxTextures + 1) * sizeof(DkImageDescriptor));
+    DkSamplerDescriptor* sd = (DkSamplerDescriptor*)((uint8_t*)dkMemBlockGetCpuAddr(g_descMem) + kImageDescriptors * sizeof(DkImageDescriptor));
     for (int f = 0; f < 2; f++)
         for (int w = 0; w < 3; w++) {
             DkSampler s;
@@ -586,6 +610,16 @@ bool init(const Config& c) {
             s.wrapMode[0] = s.wrapMode[1] = s.wrapMode[2] = wm;
             dkSamplerDescriptorInitialize(&sd[f * 3 + w], &s);
         }
+    for (int f = 0; f < 2; f++)
+        for (int w = 0; w < 3; w++) {
+            DkSampler s;
+            dkSamplerDefaults(&s);
+            s.minFilter = s.magFilter = f ? DkFilter_Linear : DkFilter_Nearest;
+            s.mipFilter = f ? DkMipFilter_Linear : DkMipFilter_Nearest;
+            s.maxAnisotropy = f ? 4.0f : 1.0f;
+            s.wrapMode[0] = s.wrapMode[1] = s.wrapMode[2] = w == 0 ? DkWrapMode_ClampToEdge : w == 1 ? DkWrapMode_Repeat : DkWrapMode_MirroredRepeat;
+            dkSamplerDescriptorInitialize(&sd[kMipSamplers + f * 3 + w], &s);
+        }
     {
         DkSampler s;  // shadow maps: depth comparison (1 = the reference is nearer), 2 x 2 filtered
         dkSamplerDefaults(&s);
@@ -594,6 +628,14 @@ bool init(const Config& c) {
         s.compareEnable = true;
         s.compareOp = DkCompareOp_Lequal;
         dkSamplerDescriptorInitialize(&sd[kShadowSampler], &s);
+    }
+    {
+        DkSampler s;
+        dkSamplerDefaults(&s);
+        s.minFilter = s.magFilter = DkFilter_Linear;
+        s.mipFilter = DkMipFilter_Linear;
+        s.wrapMode[0] = s.wrapMode[1] = s.wrapMode[2] = DkWrapMode_ClampToEdge;
+        dkSamplerDescriptorInitialize(&sd[kCubeSampler], &s);
     }
 
     const uint32_t white = 0xFFFFFFFFu;
@@ -651,16 +693,21 @@ static TextureId allocId() {
     return (TextureId)g_tex.size();
 }
 
-TextureId createTexture(int w, int h, const void* rgba, bool premultiplied, Filter f, Wrap wrap) {
+TextureId createTexture(int w, int h, const void* rgba, bool premultiplied, Filter f, Wrap wrap, int levels) {
     if (w <= 0 || h <= 0) return 0;
+    int full = 1;
+    while ((w > h ? w : h) >> full) full++;
+    levels = levels < 1 || !rgba ? 1 : levels > full ? full : levels;
     TextureId id = allocId();
     if (!id) return 0;
     Tex& t = g_tex[id - 1];
     t = Tex();
     DkImageLayout layout;
-    layoutFor(&layout, w, h, DkImageFormat_RGBA8_Unorm, 0);
+    layoutFor(&layout, w, h, DkImageFormat_RGBA8_Unorm, 0, levels);
     if (!makeImage(&t.image, &t.mem, layout)) return 0;
     t.used = true;
+    t.rgba8 = true;
+    t.levels = (uint8_t)levels;
     t.w = w;
     t.h = h;
     t.premultiplied = premultiplied;
@@ -673,10 +720,102 @@ TextureId createTexture(int w, int h, const void* rgba, bool premultiplied, Filt
     return id;
 }
 
+TextureId createHalfTexture(int w, int h, const void* rgba16f, Filter f, Wrap wrap) {
+    if (w <= 0 || h <= 0) return 0;
+    TextureId id = allocId();
+    if (!id) return 0;
+    Tex& t = g_tex[id - 1];
+    t = Tex();
+    DkImageLayout layout;
+    layoutFor(&layout, w, h, DkImageFormat_RGBA16_Float, 0);
+    if (!makeImage(&t.image, &t.mem, layout)) return 0;
+    t.used = t.half = true;
+    t.texelBytes = 8;
+    t.w = w;
+    t.h = h;
+    t.filter = f;
+    t.wrap = wrap;
+    t.bytes = (uint32_t)dkImageLayoutGetSize(&layout);
+    g_texBytes += t.bytes;
+    if (rgba16f) upload(t, rgba16f);
+    markDescriptor(id);
+    return id;
+}
+
 void updateTexture(TextureId id, const void* rgba) {
-    if (id == 0 || id > g_tex.size() || !g_tex[id - 1].used || !rgba) return;
+    if (id == 0 || id > g_tex.size() || !g_tex[id - 1].used || g_tex[id - 1].cube || !rgba) return;
     upload(g_tex[id - 1], rgba);
 }
+
+size_t cubeTextureBytes(int size, int levels, Format format) {
+    size_t n = 0;
+    for (int l = 0; l < levels; l++) {
+        const size_t s = (size_t)(size >> l > 0 ? size >> l : 1);
+        n += s * s * 6 * (format == Format::RGBA16F ? 8 : 4);
+    }
+    return n;
+}
+
+static void uploadCube(Tex& t, const void* data) {
+    const size_t bytes = cubeTextureBytes(t.w, t.levels, t.texelBytes == 8 ? Format::RGBA16F : Format::RGBA8);
+    DkMemBlock staging = makeBlock((uint32_t)bytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    if (!staging) return;
+    memcpy(dkMemBlockGetCpuAddr(staging), data, bytes);
+    runNow([&](DkCmdBuf cb) {
+        DkGpuAddr at = dkMemBlockGetGpuAddr(staging);
+        for (int l = 0; l < t.levels; l++) {
+            const uint32_t s = (uint32_t)(t.w >> l > 0 ? t.w >> l : 1);
+            DkImageView view;
+            dkImageViewDefaults(&view, &t.image);
+            view.type = DkImageType_2DArray;
+            view.mipLevelOffset = (uint8_t)l;
+            for (uint32_t f = 0; f < 6; f++) {
+                DkCopyBuf src = {at, 0, 0};
+                DkImageRect rect = {0, 0, f, s, s, 1};
+                dkCmdBufCopyBufferToImage(cb, &src, &view, &rect, 0);
+                at += (DkGpuAddr)s * s * t.texelBytes;
+            }
+        }
+    });
+    dkMemBlockDestroy(staging);
+}
+
+TextureId createCubeTexture(int size, int levels, Format format, bool srgb, const void* data) {
+    if (size <= 0 || !data) return 0;
+    int full = 1;
+    while (size >> full) full++;
+    levels = levels < 1 ? 1 : levels > full ? full : levels;
+    TextureId id = allocId();
+    if (!id) return 0;
+    Tex& t = g_tex[id - 1];
+    t = Tex();
+    DkImageLayoutMaker m;
+    dkImageLayoutMakerDefaults(&m, g_dev);
+    m.type = DkImageType_Cubemap;
+    m.format = format == Format::RGBA16F ? DkImageFormat_RGBA16_Float : srgb ? DkImageFormat_RGBA8_Unorm_sRGB : DkImageFormat_RGBA8_Unorm;
+    m.dimensions[0] = m.dimensions[1] = (uint32_t)size;
+    m.mipLevels = (uint32_t)levels;
+    DkImageLayout layout;
+    dkImageLayoutInitialize(&layout, &m);
+    if (!makeImage(&t.image, &t.mem, layout)) return 0;
+    t.used = true;
+    t.cube = true;
+    t.w = t.h = size;
+    t.levels = (uint8_t)levels;
+    t.texelBytes = format == Format::RGBA16F ? 8 : 4;
+    t.bytes = (uint32_t)dkImageLayoutGetSize(&layout);
+    g_texBytes += t.bytes;
+    uploadCube(t, data);
+    markDescriptor(id);
+    return id;
+}
+
+void updateCubeTexture(TextureId id, const void* data) {
+    if (!isCubeTexture(id) || !data) return;
+    uploadCube(g_tex[id - 1], data);
+}
+
+bool isCubeTexture(TextureId id) { return id && id <= g_tex.size() && g_tex[id - 1].used && g_tex[id - 1].cube; }
 
 void setSampler(TextureId id, Filter f, Wrap wrap) {
     if (id == 0 || id > g_tex.size()) return;
@@ -704,6 +843,8 @@ static TextureId makeRenderTexture(int w, int h, Filter f, Format format, bool d
     }
     t.used = true;
     t.render = true;
+    t.rgba8 = format == Format::RGBA8;
+    t.half = format == Format::RGBA16F;
     t.w = w;
     t.h = h;
     t.premultiplied = true;
@@ -763,8 +904,8 @@ void beginFrame() {
 
     g_fbSlot = dkQueueAcquireImage(g_queue, g_swap);
 
-    dkCmdBufBindImageDescriptorSet(g_cmd, dkMemBlockGetGpuAddr(g_descMem), kMaxTextures + 1);
-    dkCmdBufBindSamplerDescriptorSet(g_cmd, dkMemBlockGetGpuAddr(g_descMem) + (kMaxTextures + 1) * sizeof(DkImageDescriptor), kSamplers);
+    dkCmdBufBindImageDescriptorSet(g_cmd, dkMemBlockGetGpuAddr(g_descMem), kImageDescriptors);
+    dkCmdBufBindSamplerDescriptorSet(g_cmd, dkMemBlockGetGpuAddr(g_descMem) + kImageDescriptors * sizeof(DkImageDescriptor), kSamplers);
     if (g_frame == 0) dkCmdBufBarrier(g_cmd, DkBarrier_None, DkInvalidateFlags_Descriptors);  // samplers written by the CPU
     writeDescriptors();
 
@@ -1077,7 +1218,7 @@ void set3(float* d, const float* s, float w) { d[0] = s[0]; d[1] = s[1]; d[2] = 
 void bindTex3D(uint32_t slot, TextureId id) {
     if (!id || id > g_tex.size() || !g_tex[id - 1].used) id = g_white;
     const Tex& t = g_tex[id - 1];
-    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, slot, dkMakeTextureHandle(id, samplerIndex(t.filter, t.wrap)));
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, slot, dkMakeTextureHandle(id, samplerOf(t)));
 }
 
 void bindMeshShaders(int pipe, MeshShaderId program = 0) {
@@ -1226,10 +1367,11 @@ void begin3D(const View3D& v) {
     float fwd[3] = {-v.view[2], -v.view[6], -v.view[10]};  // -(third row of the view rotation)
     float fl = sqrtf(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
     if (fl > 0) fwd[0] /= fl, fwd[1] /= fl, fwd[2] /= fl;
-    set3(u.cameraDir, fwd, 0);
     const bool env = v.environment && v.environment <= g_tex.size() && g_tex[v.environment - 1].used;
+    const bool envMap = v.environmentMap && v.environmentMap <= g_tex.size() && g_tex[v.environmentMap - 1].used && g_tex[v.environmentMap - 1].render;
+    set3(u.cameraDir, fwd, envMap ? (float)g_tex[v.environmentMap - 1].w : 0.0f);
     set3(u.ambientSky, v.ambientSky, v.environmentIntensity);
-    set3(u.ambientGround, v.ambientGround, env ? 1.0f : 0.0f);
+    set3(u.ambientGround, v.ambientGround, !env ? 0.0f : g_tex[v.environment - 1].half ? 2.0f : 1.0f);
     set3(u.fogColor, v.fogColor, v.fog ? 1.0f : 0.0f);
     u.fogParams[0] = v.fogNear;
     u.fogParams[1] = v.fogFar > v.fogNear ? v.fogFar : v.fogNear + 1e-3f;
@@ -1338,6 +1480,7 @@ void begin3D(const View3D& v) {
         dkCmdBufDraw(g_cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
         g_stats.drawCalls++;
     }
+    if (envMap) bindTex3D(1, v.environmentMap);  // the meshes read the filtered map, the sky the panorama
     bindMeshPipeline();
 }
 
@@ -1472,7 +1615,7 @@ static void prepareDraw(const Draw3D& d, int pipe) {
             TextureId id = d.shaderTextures[i];
             if (!id || id > g_tex.size() || !g_tex[id - 1].used) id = g_white;
             const Tex& t = g_tex[id - 1];
-            const DkResHandle h = dkMakeTextureHandle(id, samplerIndex(t.filter, t.wrap));
+            const DkResHandle h = dkMakeTextureHandle(d.shaderTextureSrgb >> i & 1 ? id + kSrgbViews : id, samplerOf(t));
             dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 4 + i, h);
             dkCmdBufBindTexture(g_cmd, DkStage_Vertex, 4 + i, h);
         }
@@ -2288,6 +2431,31 @@ void probeStoreFace(TextureId probe, int face, TextureId faceTexture) {
     perspective(1.5707963f, 1, 0.1f, 100, proj);
     mul4(proj, view, u.viewProj);
     probePass(probe, 0, faceTexture, u, 21);
+    endProbePasses();
+}
+
+void probeStoreCube(TextureId probe, TextureId cube) {
+    if (!g_inFrame || g_inShadow || !probeMapOk(probe) || !isCubeTexture(cube)) return;
+    beginProbePasses();
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 7, dkMakeTextureHandle(cube, kCubeSampler));
+    PostUbo u;
+    memset(&u, 0, sizeof u);
+    // the cube's level whose texels match the panorama's (a 90 degree face = a quarter of its width)
+    const float lod = log2f((float)g_tex[cube - 1].w / ((float)g_tex[probe - 1].w / 4));
+    u.probeInfo[1] = lod > 0 ? lod : 0;
+    probePass(probe, 0, g_white, u, 24);
+    endProbePasses();
+}
+
+void probeStorePanorama(TextureId probe, TextureId panorama) {
+    if (!g_inFrame || g_inShadow || !probeMapOk(probe) || !panorama || panorama > g_tex.size() || !g_tex[panorama - 1].used) return;
+    const Tex& t = g_tex[panorama - 1];
+    beginProbePasses();
+    PostUbo u;
+    memset(&u, 0, sizeof u);
+    u.probeInfo[1] = t.half ? 1.0f : 0.0f;
+    u.probeInfo[2] = (float)t.w / (float)g_tex[probe - 1].w;  // source texels per map texel
+    probePass(probe, 0, panorama, u, 25);
     endProbePasses();
 }
 

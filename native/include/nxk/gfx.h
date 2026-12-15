@@ -37,9 +37,19 @@ void shutdown();
 int screenWidth();
 int screenHeight();
 
-// textures: RGBA8 pixels, rows top-down; `premultiplied` = colors already multiplied by alpha
-TextureId createTexture(int w, int h, const void* rgba, bool premultiplied, Filter f = Filter::Linear, Wrap wrap = Wrap::Clamp);
-void updateTexture(TextureId t, const void* rgba);  // whole image, same size
+// textures: RGBA8 pixels, rows top-down; `premultiplied` = colors already multiplied by alpha. `levels` > 1: `rgba` goes
+// on with the mip levels (each side halved, rounded down, at least 1), sampled trilinear with 4x anisotropy
+TextureId createTexture(int w, int h, const void* rgba, bool premultiplied, Filter f = Filter::Linear, Wrap wrap = Wrap::Clamp, int levels = 1);
+// half floats (RGBA16F, linear colors, rows top-down): HDR images
+TextureId createHalfTexture(int w, int h, const void* rgba16f, Filter f = Filter::Linear, Wrap wrap = Wrap::Clamp);
+void updateTexture(TextureId t, const void* rgba);  // whole image (every level), same size
+// cube texture for samplerCube (faces +X -X +Y -Y +Z -Z of a right-handed direction, rows top-down = GL's t from 0).
+// `data`: every mip level from size x size down, the 6 faces of each (levels <= 1 + log2(size); level sizes halve,
+// rounded down). RGBA8: `srgb` = the sampler returns linear values; RGBA16F = half floats (linear). Trilinear, clamped
+TextureId createCubeTexture(int size, int levels, Format format, bool srgb, const void* data);
+void updateCubeTexture(TextureId t, const void* data);  // every level again, same size
+size_t cubeTextureBytes(int size, int levels, Format format);  // what `data` holds
+bool isCubeTexture(TextureId t);
 void setSampler(TextureId t, Filter f, Wrap wrap);
 TextureId createRenderTexture(int w, int h, Filter f = Filter::Linear, Format format = Format::RGBA8);
 void destroyTexture(TextureId t);

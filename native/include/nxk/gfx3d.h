@@ -133,7 +133,11 @@ struct View3D {
     float ambientSky[3] = {0, 0, 0}, ambientGround[3] = {0, 0, 0};
     // environment (reflections, sky): an equirectangular texture (u = atan2(x, -z) / 2pi + 0.5, v = acos(y) / pi,
     // texels in sRGB); 0 = the ambient colors stand for it
+    // (createTexture = sRGB colors, createHalfTexture = linear HDR)
     TextureId environment = 0;
+    // the environment filtered for lighting (createProbeMap + probeStorePanorama + probeFilter): reflections blurred by
+    // roughness and the ambient light come from it; 0 = `environment` blurred towards the ambient colors (rough)
+    TextureId environmentMap = 0;
     float environmentIntensity = 1;
     // sky: 0 = none (keep the clear color), 1 = the environment texture (or the gradient below when there is none)
     int sky = 0;
@@ -215,6 +219,7 @@ struct Draw3D {
     uint32_t shaderBytes = 0;
     const TextureId* shaderTextures = nullptr;
     int shaderTextureCount = 0;
+    uint32_t shaderTextureSrgb = 0;  // bit i: shaderTextures[i] holds sRGB colors, the program samples them linear
 };
 
 // ---- shadows: one depth map, rendered by a shadow pass, read by the lit shading of one light (filtered taps)
@@ -336,6 +341,10 @@ TextureId createProbeMap(int size);
 void probeFaceView(int face, const float position[3], float view[16]);
 // stores a face rendered into `faceTexture` (RGBA16F, linear) into the probe's panorama
 void probeStoreFace(TextureId probe, int face, TextureId faceTexture);
+// stores a cube texture (gfx.h createCubeTexture) as the probe's panorama, instead of the 6 faces
+void probeStoreCube(TextureId probe, TextureId cube);
+// ... or an equirectangular texture (View3D::environment's layout and colors)
+void probeStorePanorama(TextureId probe, TextureId panorama);
 // the blurred levels and the irradiance level, once the 6 faces are stored
 void probeFilter(TextureId probe);
 
