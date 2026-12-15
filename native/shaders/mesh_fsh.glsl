@@ -56,7 +56,7 @@ layout (std140, binding = 1) uniform Draw {
     vec4 emission;
     vec4 surface;
     vec4 uvTransform;
-    vec4 extra;         // x = receives shadows
+    vec4 extra;         // x = receives shadows, y = 1 no back-face normal flip, z = specular reduction (grass: 0.85)
     vec4 maps;          // normal scale, normal map, metallic map (1 glTF, 2 Unity), emission map
     vec4 maps2;         // occlusion strength, occlusion channel (1 = G), occlusion map
 };
@@ -243,11 +243,11 @@ vec3 shadeAO(vec3 baseRgb, vec3 N, float metallic, float roughness, float ao) {
         float NdH = max(dot(N, H), 0.0), VdH = max(dot(V, H), 0.0);
         vec3 F = fresnel(f0, VdH);
         // URP on half-precision platforms (Switch, mobile) clamps its specular term to 100 (light units without pi)
-        direct += radiance * (diffuse / PI + F * min(ggx(NdH, a) * visibility(NdL, NdV, a), 100.0 / PI));
+        direct += radiance * (diffuse / PI + F * (min(ggx(NdH, a) * visibility(NdL, NdV, a), 100.0 / PI) * (1.0 - extra.z)));
     }
     vec3 R = reflect(-V, N);
     vec3 ambient = hemisphere(N) * diffuse / PI;
-    vec3 spec = environment(R, rough) * envBRDF(f0, rough, NdV);
+    vec3 spec = environment(R, rough) * envBRDF(f0, rough, NdV) * (1.0 - extra.z);
     return direct + (ambient + spec) * ao;
 }
 // the same without occlusion. Custom mesh programs (gfx3d.h createMeshShader: everything above the built-in material
@@ -295,7 +295,7 @@ void main() {
         c = base.rgb;
     } else {
         vec3 N = normalize(vNormal);
-        float face = gl_FrontFacing ? 1.0 : -1.0;
+        float face = gl_FrontFacing || extra.y > 0.5 ? 1.0 : -1.0;
         N *= face;
         if (maps.y > 0.5) N = perturbNormal(N, texture(normalMap, vUv).xyz * 2.0 - 1.0, face);
         float metallic = surface.x, rough = surface.y, ao = 1.0;

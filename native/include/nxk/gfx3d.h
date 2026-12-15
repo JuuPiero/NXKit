@@ -309,8 +309,37 @@ void orthographic(float halfWidth, float halfHeight, float zNear, float zFar, fl
 using InstancesId = uint32_t;
 InstancesId uploadInstances(const float* matrices, const float* colors, uint32_t count);
 
+// ---- terrain grass: blades scattered once into a static instance buffer, drawn with wind (grass_vsh.glsl)
+
+// one blade: terrain-local root, size, angle around Y (crossed quads), wind phase, the terrain-local normal it is lit
+// with (both faces alike), its sRGB tint (RGBA8, red in the lowest byte)
+struct GrassInstance3D {
+    float root[3];
+    float width, height, angle, phase;
+    float normal[3];
+    uint32_t color;
+};
+static_assert(sizeof(GrassInstance3D) == 44, "grass instance layout");
+// drawGrass settings: wind (speed, strength, amount), blades shrink out between 72 % and 100 % of the distance from the
+// camera, waving tint (linear), time in seconds, billboards (quads facing the view plane) or crossed quads
+struct Grass3D {
+    float windSpeed = 0.5f, windStrength = 0.5f, windAmount = 0.5f;
+    float distance = 80;
+    float windTint[3] = {0.45f, 0.31f, 0.21f};
+    float time = 0;
+    bool billboard = false;
+};
+using GrassId = uint32_t;
+GrassId createGrass(const GrassInstance3D* instances, uint32_t count);  // 0 = none
+void destroyGrass(GrassId grass);
+uint32_t grassCount(GrassId grass);
+
 void begin3D(const View3D& view);
 void drawMesh(MeshId mesh, const Draw3D& draw);
+// every blade of `grass` as `blade` (a Vertex3D mesh: x / z in [-0.5, 0.5], y in [0, 1]) with `draw`'s material
+// (model = the terrain's matrix; texture + alphaCutoff for the cutout). Lit without the back-face flip, specular
+// mostly removed (Pia's grass)
+void drawGrass(MeshId blade, const Draw3D& draw, GrassId grass, const Grass3D& params);
 // every instance of `instances` with `draw`'s material (Draw3D::model and app programs are not used: draw app programs
 // per instance with drawMesh); mirrored instances keep `draw.cull` (give them Cull::None)
 void drawMeshInstanced(MeshId mesh, const Draw3D& draw, InstancesId instances);

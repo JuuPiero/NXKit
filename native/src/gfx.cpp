@@ -40,6 +40,8 @@ extern const uint8_t nxk_shader_shadow_fsh[];
 extern const uint32_t nxk_shader_shadow_fsh_size;
 extern const uint8_t nxk_shader_meshi_vsh[];
 extern const uint32_t nxk_shader_meshi_vsh_size;
+extern const uint8_t nxk_shader_grass_vsh[];
+extern const uint32_t nxk_shader_grass_vsh_size;
 extern const uint8_t nxk_shader_shadowi_vsh[];
 extern const uint32_t nxk_shader_shadowi_vsh_size;
 extern const uint8_t nxk_shader_post_vsh[];
@@ -113,7 +115,7 @@ SpriteShaderUse g_spriteUse;                 // what the current state's shader 
 uint32_t g_spriteSerial = 0;
 uint32_t g_curShader = 0;                   // State::shader of the next draws
 DkMemBlock g_spriteUbo = nullptr;            // their block (pushed per batch)
-DkShader g_meshiVsh, g_shadowiVsh;
+DkShader g_meshiVsh, g_shadowiVsh, g_grassVsh;
 DkShader g_meshVsh, g_meshcVsh, g_meshFsh, g_skyVsh, g_skyFsh, g_shadowVsh, g_shadowFsh, g_postVsh, g_postFsh;
 DkMemBlock g_dynMem = nullptr;
 uint32_t g_slice = 0;
@@ -159,8 +161,16 @@ struct Mesh {
 };
 std::vector<Mesh> g_meshes;  // index = id - 1
 size_t g_meshBytes = 0;
+// createGrass: static instance buffers (counted in meshBytes)
+struct GrassBuf {
+    DkMemBlock mem = nullptr;
+    uint32_t count = 0, bytes = 0;
+};
+std::vector<GrassBuf> g_grass;  // index = id - 1
+std::vector<DkMemBlock> g_grassRetired[kFrames];  // destroyGrass: freed once the frame that may read them has finished
+const Grass3D* g_grassParams = nullptr;  // drawGrass: read by prepareDraw (pipe 3)
 constexpr uint32_t kFrameUboSize = 4096;  // mesh_fsh.glsl Frame (3184 bytes)
-constexpr uint32_t kDrawUboSize = 256;    // Draw (208 bytes)
+constexpr uint32_t kDrawUboSize = 256;    // Draw (256 bytes: grass_vsh declares it all)
 constexpr uint32_t kShadowUboSize = 256;  // shadow_vsh.glsl Shadow (128 bytes)
 constexpr uint32_t kPostUboSize = 768;    // post_fsh.glsl Post (720 bytes)
 DkMemBlock g_ubo3dMem = nullptr;          // Frame, Draw, Shadow, Post
@@ -221,7 +231,7 @@ struct State3D {
     bool noColor = false;
     TextureId tex = ~0u;
     bool valid = false;
-    int pipe = 0;  // bound vertex layout: 0 = Vertex3D (mesh_vsh), 1 = VertexColor3D (meshc_vsh), 2 = Vertex3D + instances (meshi_vsh)
+    int pipe = 0;  // bound vertex layout: 0 = Vertex3D (mesh_vsh), 1 = VertexColor3D (meshc_vsh), 2 = Vertex3D + instances (meshi_vsh), 3 = Vertex3D + grass (grass_vsh)
     MeshShaderId program = 0;  // pipe 0: the app program bound (0 = mesh_vsh / mesh_fsh)
 } g_s3;
 std::string g_shotPath;
@@ -535,6 +545,7 @@ bool init(const Config& c) {
     load(&g_shadowFsh, nxk_shader_shadow_fsh, nxk_shader_shadow_fsh_size);
     load(&g_postVsh, nxk_shader_post_vsh, nxk_shader_post_vsh_size);
     load(&g_meshiVsh, nxk_shader_meshi_vsh, nxk_shader_meshi_vsh_size);
+    load(&g_grassVsh, nxk_shader_grass_vsh, nxk_shader_grass_vsh_size);
     load(&g_shadowiVsh, nxk_shader_shadowi_vsh, nxk_shader_shadowi_vsh_size);
     load(&g_postFsh, nxk_shader_post_fsh, nxk_shader_post_fsh_size);
 
@@ -600,6 +611,13 @@ void shutdown() {
     for (size_t i = 0; i < g_meshes.size(); i++)
         if (g_meshes[i].mem) dkMemBlockDestroy(g_meshes[i].mem);
     g_meshes.clear();
+    for (GrassBuf& b : g_grass)
+        if (b.mem) dkMemBlockDestroy(b.mem);
+    g_grass.clear();
+    for (std::vector<DkMemBlock>& list : g_grassRetired) {
+        for (DkMemBlock b : list) dkMemBlockDestroy(b);
+        list.clear();
+    }
     dkMemBlockDestroy(g_ubo3dMem);
     dkMemBlockDestroy(g_meshShaderUbo);
     if (g_instMem) dkMemBlockDestroy(g_instMem);
@@ -718,6 +736,8 @@ void beginFrame() {
     g_ring = (int)(g_frame % kFrames);
     double t0 = platform::nowMs();
     if (g_fenceUsed[g_ring]) dkFenceWait(&g_fences[g_ring], -1);
+    for (DkMemBlock b : g_grassRetired[g_ring]) dkMemBlockDestroy(b);
+    g_grassRetired[g_ring].clear();
     g_stats = Stats();
     g_stats.gpuWaitMs = (float)(platform::nowMs() - t0);
     uint8_t* cpu = (uint8_t*)dkMemBlockGetCpuAddr(g_dynMem) + (size_t)g_ring * g_slice;
@@ -1009,6 +1029,7 @@ struct DrawUbo {
     float color[4], emission[4], surface[4], uvTransform[4], extra[4];
     float maps[4];   // normal scale, normal map bound, metallic map (0 none, 1 glTF, 2 Unity), emission map bound
     float maps2[4];  // occlusion strength, occlusion channel (0 R, 1 G), occlusion map bound
+    float grassWind[4], grassTint[4];  // grass_vsh only (drawGrass)
 };
 struct PostUbo {
     float texel[4], bloomParams[4], bloomTint[4];
@@ -1052,9 +1073,22 @@ void bindTex3D(uint32_t slot, TextureId id) {
 
 void bindMeshShaders(int pipe, MeshShaderId program = 0) {
     const MeshShader* app = !pipe && program && program <= g_meshShaders.size() ? &g_meshShaders[program - 1] : nullptr;
-    DkShader const* shaders[] = {app ? &app->vsh : pipe == 2 ? &g_meshiVsh : pipe ? &g_meshcVsh : &g_meshVsh, app ? &app->fsh : &g_meshFsh};
+    DkShader const* shaders[] = {app ? &app->vsh : pipe == 3 ? &g_grassVsh : pipe == 2 ? &g_meshiVsh : pipe ? &g_meshcVsh : &g_meshVsh, app ? &app->fsh : &g_meshFsh};
     dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
     DkVtxAttribState attribs[8] = {};
+    if (pipe == 3) {
+        attribs[0].bufferId = 0; attribs[0].offset = 0; attribs[0].size = DkVtxAttribSize_3x32; attribs[0].type = DkVtxAttribType_Float;
+        attribs[1].bufferId = 0; attribs[1].offset = 12; attribs[1].size = DkVtxAttribSize_3x32; attribs[1].type = DkVtxAttribType_Float;
+        attribs[2].bufferId = 0; attribs[2].offset = 24; attribs[2].size = DkVtxAttribSize_2x32; attribs[2].type = DkVtxAttribType_Float;
+        attribs[3].bufferId = 1; attribs[3].offset = 0; attribs[3].size = DkVtxAttribSize_3x32; attribs[3].type = DkVtxAttribType_Float;
+        attribs[4].bufferId = 1; attribs[4].offset = 12; attribs[4].size = DkVtxAttribSize_4x32; attribs[4].type = DkVtxAttribType_Float;
+        attribs[5].bufferId = 1; attribs[5].offset = 28; attribs[5].size = DkVtxAttribSize_3x32; attribs[5].type = DkVtxAttribType_Float;
+        attribs[6].bufferId = 1; attribs[6].offset = 40; attribs[6].size = DkVtxAttribSize_4x8; attribs[6].type = DkVtxAttribType_Unorm;
+        dkCmdBufBindVtxAttribState(g_cmd, attribs, 7);
+        DkVtxBufferState vbs[2] = {{(uint32_t)sizeof(Vertex3D), 0}, {(uint32_t)sizeof(GrassInstance3D), 1}};
+        dkCmdBufBindVtxBufferState(g_cmd, vbs, 2);
+        return;
+    }
     if (pipe == 2) {
         attribs[0].bufferId = 0; attribs[0].offset = 0; attribs[0].size = DkVtxAttribSize_3x32; attribs[0].type = DkVtxAttribType_Float;
         attribs[1].bufferId = 0; attribs[1].offset = 12; attribs[1].size = DkVtxAttribSize_3x32; attribs[1].type = DkVtxAttribType_Float;
@@ -1310,6 +1344,16 @@ static void prepareDraw(const Draw3D& d, int pipe) {
     memcpy(u.uvTransform, d.uvTransform, sizeof u.uvTransform);
     u.extra[0] = d.receiveShadows ? 1.0f : 0.0f;
     u.extra[1] = u.extra[2] = u.extra[3] = 0;
+    memset(u.grassWind, 0, sizeof u.grassWind);
+    memset(u.grassTint, 0, sizeof u.grassTint);
+    if (pipe == 3 && g_grassParams) {
+        const Grass3D& g = *g_grassParams;
+        u.extra[1] = 1;      // lit like the ground: no back-face flip
+        u.extra[2] = 0.85f;  // three's grass keeps 15 % of the specular
+        u.extra[3] = g.billboard ? 1.0f : 0.0f;
+        u.grassWind[0] = g.windSpeed, u.grassWind[1] = g.windStrength, u.grassWind[2] = g.windAmount, u.grassWind[3] = g.distance > 1 ? g.distance : 1;
+        set3(u.grassTint, g.windTint, g.time);
+    }
     u.maps[0] = d.normalScale;
     u.maps[1] = d.normalMap ? 1.0f : 0.0f;
     u.maps[2] = d.metallicMap ? (d.metallicLayout ? 2.0f : 1.0f) : 0.0f;
@@ -1473,6 +1517,54 @@ void drawMeshInstanced(MeshId id, const Draw3D& d, InstancesId instances) {
     g_stats.drawCalls++;
     g_stats.vertices += m.vertexCount * r->count;
     g_stats.indices += m.indexCount * r->count;
+}
+
+GrassId createGrass(const GrassInstance3D* instances, uint32_t count) {
+    if (!g_dev || !instances || !count) return 0;
+    GrassBuf b;
+    b.count = count;
+    b.bytes = alignUp(count * (uint32_t)sizeof(GrassInstance3D), DK_MEMBLOCK_ALIGNMENT);
+    b.mem = makeBlock(b.bytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    if (!b.mem) return 0;
+    memcpy(dkMemBlockGetCpuAddr(b.mem), instances, count * sizeof(GrassInstance3D));
+    g_meshBytes += b.bytes;
+    for (size_t i = 0; i < g_grass.size(); i++)
+        if (!g_grass[i].mem) {
+            g_grass[i] = b;
+            return (GrassId)(i + 1);
+        }
+    g_grass.push_back(b);
+    return (GrassId)g_grass.size();
+}
+
+void destroyGrass(GrassId id) {
+    if (!id || id > g_grass.size() || !g_grass[id - 1].mem) return;
+    // the GPU may still read it: freed when this frame's slot comes round again (no wait: patches come and go as the
+    // camera moves)
+    g_meshBytes -= g_grass[id - 1].bytes;
+    g_grassRetired[g_ring].push_back(g_grass[id - 1].mem);
+    g_grass[id - 1] = GrassBuf();
+}
+
+uint32_t grassCount(GrassId id) { return id && id <= g_grass.size() ? g_grass[id - 1].count : 0; }
+
+void drawGrass(MeshId blade, const Draw3D& d, GrassId grass, const Grass3D& params) {
+    if (!g_in3D || !blade || blade > g_meshes.size() || !g_meshes[blade - 1].mem || !grass || grass > g_grass.size() || !g_grass[grass - 1].mem) return;
+    const Mesh& m = g_meshes[blade - 1];
+    const GrassBuf& gb = g_grass[grass - 1];
+    Draw3D di = d;
+    di.shader = 0;
+    g_grassParams = &params;
+    prepareDraw(di, 3);
+    g_grassParams = nullptr;
+    DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem);
+    dkCmdBufBindVtxBuffer(g_cmd, 0, base + (m.dynamic ? (DkGpuAddr)g_ring * m.vertexBytes : 0), m.vertexBytes);
+    dkCmdBufBindVtxBuffer(g_cmd, 1, dkMemBlockGetGpuAddr(gb.mem), gb.count * (uint32_t)sizeof(GrassInstance3D));
+    dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, base + m.indexOffset);
+    dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, m.indexCount, gb.count, 0, 0, 0);
+    g_stats.drawCalls++;
+    g_stats.vertices += m.vertexCount * gb.count;
+    g_stats.indices += m.indexCount * gb.count;
 }
 
 void drawColored(const VertexColor3D* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount, const Draw3D& d) {
