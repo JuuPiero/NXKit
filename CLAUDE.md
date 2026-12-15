@@ -61,6 +61,10 @@ Nintendo Switch homebrew kit (libnx + deko3d) shared by TypeScript engines' Swit
   `imagePasses` (image_fsh.glsl, mode in `zParams.w`) ping-pongs through copies of the HDR image owned by `g_image`
   (one SSR and one TAA history: one camera) and leaves the result in the caller's image; call it after the camera's
   draws and before `postProcess`. With TAA the caller jitters `View3D::projection` itself.
+  `bakeGradingLut` (lut_fsh.glsl) draws URP's grading chain into an N² x N strip for `OutputTransform::lut`: bake only
+  when the values change. deko3d picks 2-GOB blocks for images of 6 - 8 rows but sizes and samples them as 1 GOB (heap
+  overflow + scrambled texels): `layoutFor` / `createCubeTexture` force `DkTileSize_OneGob` for images of <= 8 rows — do
+  the same for any new image layout.
   Textures created during a frame write their descriptor into that frame's command list (`markDescriptor`).
   Directional shadow cascades (`Shadow3D::cascades`, smallest first) share one map: the shader takes the first one
   holding the point and clamps its filter taps to that cascade's rect; `FrameUbo` and `PostUbo` (fog) both carry them.

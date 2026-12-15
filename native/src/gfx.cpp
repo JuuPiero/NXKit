@@ -50,6 +50,8 @@ extern const uint8_t nxk_shader_post_fsh[];
 extern const uint32_t nxk_shader_post_fsh_size;
 extern const uint8_t nxk_shader_image_fsh[];
 extern const uint32_t nxk_shader_image_fsh_size;
+extern const uint8_t nxk_shader_lut_fsh[];
+extern const uint32_t nxk_shader_lut_fsh_size;
 
 namespace nxk {
 namespace gfx {
@@ -127,7 +129,7 @@ uint32_t g_spriteSerial = 0;
 uint32_t g_curShader = 0;                   // State::shader of the next draws
 DkMemBlock g_spriteUbo = nullptr;            // their block (pushed per batch)
 DkShader g_meshiVsh, g_shadowiVsh, g_grassVsh;
-DkShader g_meshVsh, g_meshcVsh, g_meshFsh, g_skyVsh, g_skyFsh, g_shadowVsh, g_shadowFsh, g_postVsh, g_postFsh, g_imageFsh;
+DkShader g_meshVsh, g_meshcVsh, g_meshFsh, g_skyVsh, g_skyFsh, g_shadowVsh, g_shadowFsh, g_postVsh, g_postFsh, g_imageFsh, g_lutFsh;
 DkMemBlock g_dynMem = nullptr;
 uint32_t g_slice = 0;
 DkCmdBuf g_cmd = nullptr;
@@ -320,6 +322,9 @@ void layoutFor(DkImageLayout* layout, int w, int h, DkImageFormat fmt, uint32_t 
     m.dimensions[0] = (uint32_t)w;
     m.dimensions[1] = (uint32_t)h;
     m.mipLevels = (uint32_t)levels;
+    // deko3d gives images of 6 - 8 rows blocks of two GOBs (1.5 x the height, rounded up) but sizes and samples them as one:
+    // copies wrote behind the image's memory (heap corruption) and it read back scrambled
+    if (h <= 8 && !(flags & DkImageFlags_PitchLinear)) m.flags |= DkImageFlags_CustomTileSize, m.tileSize = DkTileSize_OneGob;
     dkImageLayoutInitialize(layout, &m);
 }
 
@@ -594,6 +599,7 @@ bool init(const Config& c) {
     load(&g_shadowiVsh, nxk_shader_shadowi_vsh, nxk_shader_shadowi_vsh_size);
     load(&g_postFsh, nxk_shader_post_fsh, nxk_shader_post_fsh_size);
     load(&g_imageFsh, nxk_shader_image_fsh, nxk_shader_image_fsh_size);
+    load(&g_lutFsh, nxk_shader_lut_fsh, nxk_shader_lut_fsh_size);
 
     // per-frame memory: command memory, vertex stream, index stream
     g_vtxCap = c.vertexBytes / sizeof(Vertex);
@@ -816,6 +822,7 @@ TextureId createCubeTexture(int size, int levels, Format format, bool srgb, cons
     m.format = format == Format::RGBA16F ? DkImageFormat_RGBA16_Float : srgb ? DkImageFormat_RGBA8_Unorm_sRGB : DkImageFormat_RGBA8_Unorm;
     m.dimensions[0] = m.dimensions[1] = (uint32_t)size;
     m.mipLevels = (uint32_t)levels;
+    if (size <= 8) m.flags |= DkImageFlags_CustomTileSize, m.tileSize = DkTileSize_OneGob;  // (layoutFor)
     DkImageLayout layout;
     dkImageLayoutInitialize(&layout, &m);
     if (!makeImage(&t.image, &t.mem, layout)) return 0;
@@ -2577,6 +2584,39 @@ void dropImages(TextureId* t, int n) {
 }
 
 }  // namespace
+
+void bakeGradingLut(TextureId target, int n, const GradingLut& g) {
+    if (!g_inFrame || g_inShadow || n < 2 || !target || target > g_tex.size() || !g_tex[target - 1].used || !g_tex[target - 1].render) return;
+    struct LutUbo {  // lut_fsh.glsl Grade
+        float size[4], params[4], balance[4], filter[4], mixer[3][4], shadows[4], midtones[4], highlights[4], limits[4];
+        float lift[4], gamma[4], gain[4], splitShadows[4], splitHighlights[4], modes[4], lookup[4];
+    } u;
+    static_assert(sizeof(LutUbo) <= kPostUboSize, "LUT UBO");
+    memset(&u, 0, sizeof u);
+    u.size[0] = (float)n, u.size[1] = g.display ? 1 : 0;
+    u.params[0] = g.exposure, u.params[1] = g.contrast, u.params[2] = g.saturation, u.params[3] = g.hueShift;
+    set3(u.balance, g.balance, g.whiteBalance ? 1 : 0);
+    set3(u.filter, g.filter, 1);
+    for (int i = 0; i < 3; i++) set3(u.mixer[i], g.mixer[i], 0);
+    set3(u.shadows, g.shadows, g.tones ? 1 : 0), set3(u.midtones, g.midtones, 0), set3(u.highlights, g.highlights, 0);
+    memcpy(u.limits, g.limits, sizeof u.limits);
+    set3(u.lift, g.lift, 0), set3(u.gamma, g.gamma, 0), set3(u.gain, g.gain, 0);
+    set3(u.splitShadows, g.splitShadows, g.split ? 1 : 0), set3(u.splitHighlights, g.splitHighlights, g.splitBalance);
+    u.modes[0] = (float)g.tonemapping, u.modes[1] = g.curves && g.rgbCurves ? 1 : 0, u.modes[2] = g.curves && g.hueCurves ? 1 : 0;
+    u.lookup[0] = g.lookupContribution, u.lookup[1] = g.lookup && g.lookupWidth > 0 && g.lookupHeight > 1 ? 1 : 0;
+    if (u.lookup[1] > 0) u.lookup[2] = 1.0f / (float)g.lookupWidth, u.lookup[3] = 1.0f / (float)g.lookupHeight;
+    beginProbePasses();
+    bindPassShaders(g_lutFsh);
+    bindPostTarget(target, n * n, n, false);
+    dkCmdBufPushConstants(g_cmd, dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize + kDrawUboSize + kShadowUboSize, kPostUboSize, 0, sizeof u, &u);
+    const uint32_t lin = samplerIndex(Filter::Linear, Wrap::Clamp);
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 0, dkMakeTextureHandle(g.curves ? g.curves : g_white, lin));
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 1, dkMakeTextureHandle(g.lookup ? g.lookup : g_white, lin));
+    dkCmdBufDraw(g_cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+    g_stats.drawCalls++;
+    dkCmdBufBarrier(g_cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    endProbePasses();
+}
 
 void imagePasses(TextureId hdr, const View3D& view, const ImagePasses3D& p) {
     if (!g_inFrame || g_inShadow || !hdr || hdr > g_tex.size() || !g_tex[hdr - 1].used || !g_tex[hdr - 1].dsMem) return;

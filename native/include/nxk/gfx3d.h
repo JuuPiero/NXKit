@@ -389,6 +389,31 @@ struct ImagePasses3D {
     uint32_t camera = 0;            // one history is kept: another camera (or `reset`) starts it over
     bool reset = false;
 };
+// Color grading baked on the GPU into a LUT for OutputTransform::lut (URP's Uber grading steps in order; colors linear unless
+// `display`). `target` = createRenderTexture(n * n, n), `lutSize` = n. Call it inside a frame, outside 3D; the caller's
+// target is bound again by its next beginTarget.
+struct GradingLut {
+    bool display = false;                    // the image holds display values (OutputTransform::display)
+    float exposure = 1, contrast = 1, saturation = 1;  // factors
+    float hueShift = 0;                      // turns
+    bool whiteBalance = false;
+    float balance[3] = {1, 1, 1};            // LMS factors
+    float filter[3] = {1, 1, 1};
+    float mixer[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};  // rows = output red, green, blue
+    bool tones = false;                      // shadows / midtones / highlights factors, limits (start, end, start, end)
+    float shadows[3] = {1, 1, 1}, midtones[3] = {1, 1, 1}, highlights[3] = {1, 1, 1}, limits[4] = {0, 0.3f, 0.55f, 1};
+    float lift[3] = {0, 0, 0}, gamma[3] = {1, 1, 1}, gain[3] = {1, 1, 1};
+    bool split = false;                      // split toning
+    float splitShadows[3] = {0.5f, 0.5f, 0.5f}, splitHighlights[3] = {0.5f, 0.5f, 0.5f}, splitBalance = 0;
+    int tonemapping = 0;                     // 0 none, 1 Neutral, 2 ACES, 3 AgX
+    TextureId curves = 0;                    // 128 x 8 rows: master, red, green, blue, hue/hue, hue/sat, sat/sat, lum/sat
+    bool rgbCurves = false, hueCurves = false;
+    TextureId lookup = 0;                    // strip LUT image (n * n x n, sRGB values), its size
+    int lookupWidth = 0, lookupHeight = 0;
+    float lookupContribution = 1;
+};
+void bakeGradingLut(TextureId target, int lutSize, const GradingLut& g);
+
 // `hdr`: the RGBA16F render texture `view` was drawn into (its current target or not); leaves `hdr` bound by the caller's
 // next beginTarget
 void imagePasses(TextureId hdr, const View3D& view, const ImagePasses3D& passes);

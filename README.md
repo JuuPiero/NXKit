@@ -31,7 +31,7 @@ native/include/nxk/   header C++
                với 1 - 4 cascade nằm cạnh nhau trong map (`ShadowCascade3D`); đèn point / spot: một atlas
                `localShadowMap` gồm các ô `ShadowTile3D`, vẽ bằng ShadowPass3D có viewport, point = 6 mặt cube); HDR + bloom
                (render texture RGBA16F, postProcess: threshold mềm, downsample / upsample nửa độ phân giải, ghép
-               rồi output transform, FXAA tuỳ chọn); `imagePasses` trên ảnh HDR vừa vẽ, đọc độ sâu của nó: decal, SSAO,
+               rồi output transform, FXAA tuỳ chọn), `bakeGradingLut` (vẽ LUT màu 32³ của URP trên GPU); `imagePasses` trên ảnh HDR vừa vẽ, đọc độ sâu của nó: decal, SSAO,
                contact shadow, phản chiếu screen space (cộng dồn), fog thể tích, TAA + làm nét; chương trình mesh của app (createMeshShader: vertex + fragment
                của uam, ghép từ phần trên `void main` của mesh_vsh.glsl / mesh_fsh.glsl — có `shade` = ánh sáng của
                kit và `finish` = fog + output transform; block riêng binding 2, tối đa 8 texture từ binding 4,
