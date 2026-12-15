@@ -39,7 +39,9 @@ native/include/nxk/   header C++
                với grass_vsh.glsl: gió, thu nhỏ dần trước khoảng cách detail, hai quad chéo hoặc billboard; mesh_fsh
                không lật pháp tuyến mặt sau và giảm specular cho cỏ; destroyGrass giải phóng sau khi frame dùng nó xong);
                lightmap (createMesh nhận uv1 tuỳ chọn, Draw3D::lightMap + lightMapTransform: texture RGBM, E/π =
-               rgb² × a × 16, thay ánh sáng môi trường khuếch tán; chỉ chương trình có sẵn, mesh không có uv1 bỏ qua);
+               rgb² × a × 16, thay ánh sáng môi trường khuếch tán; mesh không có uv1 bỏ qua); màu đỉnh
+               (createMesh / updateMesh nhận colors, Draw3D::vertexColors cho chương trình có sẵn; chương trình của app
+               luôn nhận `inColor` / `inUv1`), Draw3D::textureRepeat;
                reflection probe (createProbeMap: atlas RGBA16F = panorama + 4 mức mờ theo độ nhám + mức irradiance;
                app vẽ 6 mặt bằng probeFaceView rồi probeStoreFace, cuối cùng probeFilter; View3D::probes, Draw3D::probe /
                probe2 / probeWeight: box projection, trộn hai probe hoặc probe với sky);

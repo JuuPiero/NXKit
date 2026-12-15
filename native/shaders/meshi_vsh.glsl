@@ -10,11 +10,12 @@ layout (location = 4) in vec4 inModel1;
 layout (location = 5) in vec4 inModel2;
 layout (location = 6) in vec4 inModel3;
 layout (location = 7) in vec4 inColor;   // instance: linear color x Draw.color
+layout (location = 8) in vec4 inVertexColor;
 
 layout (location = 0) out vec3 vWorld;
 layout (location = 1) out vec3 vNormal;
 layout (location = 2) out vec2 vUv;
-layout (location = 3) out vec4 vColor;  // the instance color
+layout (location = 3) out vec4 vColor;  // instance color x vertex color
 
 struct Light {
     vec4 position;   // xyz, w = type (0 directional, 1 point, 2 spot)
@@ -62,6 +63,6 @@ void main() {
     vec3 a = inModel0.xyz, b = inModel1.xyz, c = inModel2.xyz;
     vNormal = mat3(cross(b, c), cross(c, a), cross(a, b)) * (dot(a, cross(b, c)) < 0.0 ? -inNormal : inNormal);
     vUv = inUv * uvTransform.xy + uvTransform.zw;
-    vColor = inColor;
+    vColor = inColor * inVertexColor;
     gl_Position = viewProj * w;
 }

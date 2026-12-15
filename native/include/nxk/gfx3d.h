@@ -35,13 +35,15 @@ static_assert(sizeof(VertexColor3D) == 24, "vertex layout");
 
 using MeshId = uint32_t;  // 0 = none
 
-// a static mesh in GPU memory (copied: the arrays can be freed). `uv1` (vertexCount x 2 floats, optional) = a second
-// uv set read only by lightmapped draws (Draw3D::lightMap)
-MeshId createMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, const float* uv1 = nullptr);
+// a static mesh in GPU memory (copied: the arrays can be freed). Optional streams: `uv1` (vertexCount x 2 floats) = a
+// second uv set (lightmapped draws, Draw3D::lightMap; app programs: inUv1), `colors` (vertexCount x 4 floats, linear) =
+// vertex colors multiplying the material color (Draw3D::vertexColors; app programs: inColor)
+MeshId createMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, const float* uv1 = nullptr, const float* colors = nullptr);
 // a mesh whose vertices change every frame (CPU skinning, morphing): one vertex copy per frame in flight, written
-// by updateMesh between gfx::beginFrame and the draws that use it; indices fixed
-MeshId createDynamicMesh(uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount);
-void updateMesh(MeshId m, const Vertex3D* vertices);
+// by updateMesh between gfx::beginFrame and the draws that use it; indices and uv1 fixed, colors written again by
+// updateMesh when given (a mesh created with colors)
+MeshId createDynamicMesh(uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, const float* uv1 = nullptr, const float* colors = nullptr);
+void updateMesh(MeshId m, const Vertex3D* vertices, const float* colors = nullptr);
 void destroyMesh(MeshId m);
 size_t meshBytes();
 
@@ -219,6 +221,9 @@ struct Draw3D {
     uint32_t shaderBytes = 0;
     const TextureId* shaderTextures = nullptr;
     int shaderTextureCount = 0;
+    bool vertexColors = false;       // the built-in program multiplies by the mesh's colors (app programs always get them)
+    uint32_t textureRepeat = 0;      // sampled with Repeat whatever the texture's wrap: bit i = shaderTextures[i], bit 31 =
+                                     // texture and the material maps
     uint32_t shaderTextureSrgb = 0;  // bit i: shaderTextures[i] holds sRGB colors, the program samples them linear
 };
 

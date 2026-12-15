@@ -167,6 +167,8 @@ struct Mesh {
     uint32_t vertexCount = 0, indexCount = 0, indexOffset = 0, bytes = 0;
     uint32_t vertexBytes = 0;  // one vertex copy (dynamic meshes: kFrames copies, the frame's at g_ring)
     uint32_t uv1Offset = 0;    // createMesh uv1: 2 floats per vertex after the indices (0 = none)
+    uint32_t colorOffset = 0;  // colors: 4 floats per vertex (dynamic meshes: kFrames copies of colorBytes), 0 = none
+    uint32_t colorBytes = 0;
     bool dynamic = false;
 };
 std::vector<Mesh> g_meshes;  // index = id - 1
@@ -186,7 +188,10 @@ constexpr uint32_t kFrameUboSize = 4096;  // mesh_fsh.glsl Frame (3568 bytes)
 constexpr uint32_t kDrawUboSize = 512;    // Draw (272 bytes; uniform buffers are 256-byte aligned)
 constexpr uint32_t kShadowUboSize = 256;  // shadow_vsh.glsl Shadow (128 bytes)
 constexpr uint32_t kPostUboSize = 768;    // post_fsh.glsl Post (736 bytes)
-DkMemBlock g_ubo3dMem = nullptr;          // Frame, Draw, Shadow, Post
+DkMemBlock g_ubo3dMem = nullptr;          // Frame, Draw, Shadow, Post, the constant vertex streams
+constexpr uint32_t kConstVertexAt = kFrameUboSize + kDrawUboSize + kShadowUboSize + kPostUboSize;  // white, uv 0 (bindMeshStreams)
+bool g_drawUv1 = false;                   // drawMeshRanges: the mesh has a uv1 stream (read by prepareDraw)
+uint32_t g_streamStrides = ~0u;           // bindMeshStreams: the vertex buffer layout bound
 // app mesh programs (createMeshShader): their block (binding 2 of both stages, pushed per draw)
 struct MeshShader {
     DkMemBlock mem = nullptr;
@@ -244,6 +249,7 @@ struct State3D {
     uint8_t stencilBits = 0;
     bool noColor = false;
     TextureId tex = ~0u;
+    bool texRepeat = false;
     bool valid = false;
     int pipe = 0;  // bound vertex layout: 0 = Vertex3D (mesh_vsh), 1 = VertexColor3D (meshc_vsh), 2 = Vertex3D + instances (meshi_vsh), 3 = Vertex3D + grass (grass_vsh)
     MeshShaderId program = 0;  // pipe 0: the app program bound (0 = mesh_vsh / mesh_fsh)
@@ -252,7 +258,7 @@ std::string g_shotPath;
 DkMemBlock g_shotMem = nullptr;
 
 uint32_t samplerIndex(Filter f, Wrap w) { return (uint32_t)f * 3 + (uint32_t)w; }
-uint32_t samplerOf(const Tex& t) { return t.cube ? kCubeSampler : samplerIndex(t.filter, t.wrap) + (t.levels > 1 ? kMipSamplers : 0); }
+uint32_t samplerOf(const Tex& t, bool repeat = false) { return t.cube ? kCubeSampler : samplerIndex(t.filter, repeat ? Wrap::Repeat : t.wrap) + (t.levels > 1 ? kMipSamplers : 0); }
 
 DkMemBlock makeBlock(uint32_t size, uint32_t flags) {
     DkMemBlockMaker m;
@@ -591,7 +597,11 @@ bool init(const Config& c) {
     g_descMem = makeBlock((kImageDescriptors + kSamplers) * sizeof(DkImageDescriptor), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     g_uboMem = makeBlock(2 * kUboSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     g_spriteUbo = makeBlock(kSpriteShaderData, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
-    g_ubo3dMem = makeBlock(kFrameUboSize + kDrawUboSize + kShadowUboSize + kPostUboSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    g_ubo3dMem = makeBlock(alignUp(kConstVertexAt + 32, DK_MEMBLOCK_ALIGNMENT), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    if (g_ubo3dMem) {
+        static const float constant[8] = {1, 1, 1, 1, 0, 0, 0, 0};
+        memcpy((uint8_t*)dkMemBlockGetCpuAddr(g_ubo3dMem) + kConstVertexAt, constant, sizeof constant);
+    }
     g_meshShaderUbo = makeBlock(kMeshShaderData, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
 
     DkQueueMaker qm;
@@ -1215,17 +1225,17 @@ static_assert(sizeof(DrawUbo) <= kDrawUboSize, "Draw UBO");
 
 void set3(float* d, const float* s, float w) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = w; }
 
-void bindTex3D(uint32_t slot, TextureId id) {
+void bindTex3D(uint32_t slot, TextureId id, bool repeat = false) {
     if (!id || id > g_tex.size() || !g_tex[id - 1].used) id = g_white;
     const Tex& t = g_tex[id - 1];
-    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, slot, dkMakeTextureHandle(id, samplerOf(t)));
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, slot, dkMakeTextureHandle(id, samplerOf(t, repeat)));
 }
 
 void bindMeshShaders(int pipe, MeshShaderId program = 0) {
     const MeshShader* app = !pipe && program && program <= g_meshShaders.size() ? &g_meshShaders[program - 1] : nullptr;
     DkShader const* shaders[] = {app ? &app->vsh : pipe == 3 ? &g_grassVsh : pipe == 2 ? &g_meshiVsh : pipe ? &g_meshcVsh : &g_meshVsh, app ? &app->fsh : &g_meshFsh};
     dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
-    DkVtxAttribState attribs[8] = {};
+    DkVtxAttribState attribs[9] = {};
     if (pipe == 3) {
         attribs[0].bufferId = 0; attribs[0].offset = 0; attribs[0].size = DkVtxAttribSize_3x32; attribs[0].type = DkVtxAttribType_Float;
         attribs[1].bufferId = 0; attribs[1].offset = 12; attribs[1].size = DkVtxAttribSize_3x32; attribs[1].type = DkVtxAttribType_Float;
@@ -1246,9 +1256,9 @@ void bindMeshShaders(int pipe, MeshShaderId program = 0) {
         for (int k = 0; k < 5; k++) {  // matrix columns, color
             attribs[3 + k].bufferId = 1; attribs[3 + k].offset = 16 * k; attribs[3 + k].size = DkVtxAttribSize_4x32; attribs[3 + k].type = DkVtxAttribType_Float;
         }
-        dkCmdBufBindVtxAttribState(g_cmd, attribs, 8);
-        DkVtxBufferState vbs[2] = {{(uint32_t)sizeof(Vertex3D), 0}, {kInstanceBytes, 1}};
-        dkCmdBufBindVtxBufferState(g_cmd, vbs, 2);
+        attribs[8].bufferId = 2; attribs[8].offset = 0; attribs[8].size = DkVtxAttribSize_4x32; attribs[8].type = DkVtxAttribType_Float;
+        dkCmdBufBindVtxAttribState(g_cmd, attribs, 9);
+        g_streamStrides = ~0u;
         return;
     }
     if (pipe) {
@@ -1259,16 +1269,35 @@ void bindMeshShaders(int pipe, MeshShaderId program = 0) {
         attribs[0].bufferId = 0; attribs[0].offset = 0; attribs[0].size = DkVtxAttribSize_3x32; attribs[0].type = DkVtxAttribType_Float;
         attribs[1].bufferId = 0; attribs[1].offset = 12; attribs[1].size = DkVtxAttribSize_3x32; attribs[1].type = DkVtxAttribType_Float;
         attribs[2].bufferId = 0; attribs[2].offset = 24; attribs[2].size = DkVtxAttribSize_2x32; attribs[2].type = DkVtxAttribType_Float;
-        // uv1 (lightmaps): buffer 1, bound by drawMesh to the mesh's uv1 (or its vertices: read, unused)
+        // uv1 and colors: buffers 1 / 2, bound by bindMeshStreams to the mesh's streams or to one constant element
         attribs[3].bufferId = 1; attribs[3].offset = 0; attribs[3].size = DkVtxAttribSize_2x32; attribs[3].type = DkVtxAttribType_Float;
-        dkCmdBufBindVtxAttribState(g_cmd, attribs, 4);
-        DkVtxBufferState vbs[2] = {{(uint32_t)sizeof(Vertex3D), 0}, {8, 0}};
-        dkCmdBufBindVtxBufferState(g_cmd, vbs, 2);
+        attribs[4].bufferId = 2; attribs[4].offset = 0; attribs[4].size = DkVtxAttribSize_4x32; attribs[4].type = DkVtxAttribType_Float;
+        dkCmdBufBindVtxAttribState(g_cmd, attribs, 5);
+        g_streamStrides = ~0u;
         return;
     }
     dkCmdBufBindVtxAttribState(g_cmd, attribs, 3);
     DkVtxBufferState vbs = {(uint32_t)sizeof(VertexColor3D), 0};
     dkCmdBufBindVtxBufferState(g_cmd, &vbs, 1);
+}
+
+// a mesh's vertices (buffer 0), uv1 (1; instanced draws: `instances`) and colors (2). A missing stream = one constant
+// element read by every vertex (stride 0): uv 0, white
+void bindMeshStreams(const Mesh& m, bool colors, DkGpuAddr instances = 0, uint32_t instanceBytes = 0) {
+    const DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem), none = dkMemBlockGetGpuAddr(g_ubo3dMem) + kConstVertexAt;
+    colors = colors && m.colorOffset;
+    const uint32_t strides = (m.uv1Offset ? 1u : 0u) | (colors ? 2u : 0u) | (instances ? 4u : 0u);
+    if (strides != g_streamStrides) {
+        g_streamStrides = strides;
+        DkVtxBufferState vbs[3] = {{(uint32_t)sizeof(Vertex3D), 0}, {instances ? kInstanceBytes : m.uv1Offset ? 8u : 0u, instances ? 1u : 0u}, {colors ? 16u : 0u, 0}};
+        dkCmdBufBindVtxBufferState(g_cmd, vbs, 3);
+    }
+    dkCmdBufBindVtxBuffer(g_cmd, 0, base + (m.dynamic ? (DkGpuAddr)g_ring * m.vertexBytes : 0), m.vertexBytes);
+    if (instances) dkCmdBufBindVtxBuffer(g_cmd, 1, instances, instanceBytes);
+    else if (m.uv1Offset) dkCmdBufBindVtxBuffer(g_cmd, 1, base + m.uv1Offset, m.vertexCount * 8);
+    else dkCmdBufBindVtxBuffer(g_cmd, 1, none + 16, 16);
+    if (colors) dkCmdBufBindVtxBuffer(g_cmd, 2, base + m.colorOffset + (m.dynamic ? (DkGpuAddr)g_ring * m.colorBytes : 0), m.colorBytes);
+    else dkCmdBufBindVtxBuffer(g_cmd, 2, none, 16);
 }
 
 void bindMeshPipeline() {
@@ -1278,7 +1307,7 @@ void bindMeshPipeline() {
 
 }  // namespace
 
-static MeshId makeMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, bool dynamic, const float* uv1 = nullptr) {
+static MeshId makeMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, bool dynamic, const float* uv1, const float* colors) {
     if (!g_dev || (!vertices && !dynamic) || !indices || !vertexCount || !indexCount) return 0;
     Mesh m;
     m.vertexCount = vertexCount;
@@ -1287,7 +1316,13 @@ static MeshId makeMesh(const Vertex3D* vertices, uint32_t vertexCount, const uin
     m.vertexBytes = alignUp(vertexCount * (uint32_t)sizeof(Vertex3D), 256);
     m.indexOffset = m.vertexBytes * (dynamic ? kFrames : 1);
     if (uv1) m.uv1Offset = alignUp(m.indexOffset + indexCount * 4, 256);
-    m.bytes = alignUp(uv1 ? m.uv1Offset + vertexCount * 8 : m.indexOffset + indexCount * 4, DK_MEMBLOCK_ALIGNMENT);
+    uint32_t end = uv1 ? m.uv1Offset + vertexCount * 8 : m.indexOffset + indexCount * 4;
+    if (colors) {
+        m.colorBytes = alignUp(vertexCount * 16, 256);
+        m.colorOffset = alignUp(end, 256);
+        end = m.colorOffset + m.colorBytes * (dynamic ? kFrames : 1);
+    }
+    m.bytes = alignUp(end, DK_MEMBLOCK_ALIGNMENT);
     m.mem = makeBlock(m.bytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     if (!m.mem) return 0;
     uint8_t* cpu = (uint8_t*)dkMemBlockGetCpuAddr(m.mem);
@@ -1297,6 +1332,8 @@ static MeshId makeMesh(const Vertex3D* vertices, uint32_t vertexCount, const uin
     }
     memcpy(cpu + m.indexOffset, indices, indexCount * 4);
     if (uv1) memcpy(cpu + m.uv1Offset, uv1, (size_t)vertexCount * 8);
+    if (colors)
+        for (int k = 0; k < (dynamic ? kFrames : 1); k++) memcpy(cpu + m.colorOffset + k * m.colorBytes, colors, (size_t)vertexCount * 16);
     g_meshBytes += m.bytes;
     for (size_t i = 0; i < g_meshes.size(); i++)
         if (!g_meshes[i].mem) {
@@ -1307,20 +1344,21 @@ static MeshId makeMesh(const Vertex3D* vertices, uint32_t vertexCount, const uin
     return (MeshId)g_meshes.size();
 }
 
-MeshId createMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, const float* uv1) {
-    return makeMesh(vertices, vertexCount, indices, indexCount, false, uv1);
+MeshId createMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, const float* uv1, const float* colors) {
+    return makeMesh(vertices, vertexCount, indices, indexCount, false, uv1, colors);
 }
 
-MeshId createDynamicMesh(uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount) {
-    return makeMesh(nullptr, vertexCount, indices, indexCount, true);
+MeshId createDynamicMesh(uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, const float* uv1, const float* colors) {
+    return makeMesh(nullptr, vertexCount, indices, indexCount, true, uv1, colors);
 }
 
-void updateMesh(MeshId id, const Vertex3D* vertices) {
+void updateMesh(MeshId id, const Vertex3D* vertices, const float* colors) {
     if (!id || id > g_meshes.size() || !g_meshes[id - 1].mem || !vertices) return;
     const Mesh& m = g_meshes[id - 1];
     if (!m.dynamic) return;
     uint8_t* cpu = (uint8_t*)dkMemBlockGetCpuAddr(m.mem) + (size_t)g_ring * m.vertexBytes;
     memcpy(cpu, vertices, m.vertexCount * sizeof(Vertex3D));
+    if (colors && m.colorOffset) memcpy((uint8_t*)dkMemBlockGetCpuAddr(m.mem) + m.colorOffset + (size_t)g_ring * m.colorBytes, colors, (size_t)m.vertexCount * 16);
 }
 
 void destroyMesh(MeshId id) {
@@ -1531,7 +1569,8 @@ static void prepareDraw(const Draw3D& d, int pipe) {
     u.maps2[1] = d.occlusionChannel ? 1.0f : 0.0f;
     u.maps2[2] = d.occlusionMap ? 1.0f : 0.0f;
     u.maps2[3] = 0;
-    if (!pipe && !d.shader && d.lightMap) {
+    if (!pipe) u.aux1[0] = g_drawUv1 ? 1.0f : 0.0f;
+    if (!pipe && d.lightMap) {
         u.maps2[3] = 1;
         memcpy(u.aux0, d.lightMapTransform, sizeof u.aux0);
     }
@@ -1540,7 +1579,7 @@ static void prepareDraw(const Draw3D& d, int pipe) {
     u.probe[0] = probe1 ? (float)d.probe : -1.0f;
     u.probe[1] = probe2 ? (float)d.probe2 : -1.0f;
     u.probe[2] = !probe1 ? 1.0f : d.probeWeight < 0 ? 0.0f : d.probeWeight > 1 ? 1.0f : d.probeWeight;
-    u.probe[3] = 0;
+    u.probe[3] = d.blend == Blend::None ? 1.0f : 0.0f;  // opaque: alpha 1
 
     // mirrored transforms turn the winding around (the front face changes, not the cull side: gl_FrontFacing stays right)
     const Cull cull = d.cull;
@@ -1584,19 +1623,21 @@ static void prepareDraw(const Draw3D& d, int pipe) {
         s.blend = d.blend;
         s.noColor = writeMask;
     }
-    if (!s.valid || s.tex != d.texture) {
-        bindTex3D(0, d.texture);
+    const bool repeat = d.textureRepeat >> 31 != 0;
+    if (!s.valid || s.tex != d.texture || s.texRepeat != repeat) {
+        bindTex3D(0, d.texture, repeat);
         s.tex = d.texture;
+        s.texRepeat = repeat;
     }
     const MeshShaderId program = !pipe && d.shader && d.shader <= g_meshShaders.size() ? d.shader : 0;
     // the built-in program's material maps: slots 4..7 (the app programs' slots; they bind their own per draw)
     if (!program && (d.normalMap || d.metallicMap || d.occlusionMap || d.emissionMap)) {
-        if (d.normalMap) bindTex3D(4, d.normalMap);
-        if (d.metallicMap) bindTex3D(5, d.metallicMap);
-        if (d.occlusionMap) bindTex3D(6, d.occlusionMap);
-        if (d.emissionMap) bindTex3D(7, d.emissionMap);
+        if (d.normalMap) bindTex3D(4, d.normalMap, repeat);
+        if (d.metallicMap) bindTex3D(5, d.metallicMap, repeat);
+        if (d.occlusionMap) bindTex3D(6, d.occlusionMap, repeat);
+        if (d.emissionMap) bindTex3D(7, d.emissionMap, repeat);
     }
-    if (!program && !pipe && d.lightMap) bindTex3D(13, d.lightMap);
+    if (!pipe && d.lightMap) bindTex3D(13, d.lightMap);
     if (probe1) bindTex3D(14, g_probeMaps[d.probe]);
     if (probe2) bindTex3D(15, g_probeMaps[d.probe2]);
     if (s.pipe != pipe || s.program != program) {
@@ -1615,7 +1656,7 @@ static void prepareDraw(const Draw3D& d, int pipe) {
             TextureId id = d.shaderTextures[i];
             if (!id || id > g_tex.size() || !g_tex[id - 1].used) id = g_white;
             const Tex& t = g_tex[id - 1];
-            const DkResHandle h = dkMakeTextureHandle(d.shaderTextureSrgb >> i & 1 ? id + kSrgbViews : id, samplerOf(t));
+            const DkResHandle h = dkMakeTextureHandle(d.shaderTextureSrgb >> i & 1 ? id + kSrgbViews : id, samplerOf(t, d.textureRepeat >> i & 1));
             dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 4 + i, h);
             dkCmdBufBindTexture(g_cmd, DkStage_Vertex, 4 + i, h);
         }
@@ -1652,6 +1693,7 @@ void drawMesh(MeshId id, const Draw3D& d) {
 void drawMeshRanges(MeshId id, const Draw3D& d, const IndexRange* ranges, uint32_t rangeCount) {
     if (!g_in3D || !ranges || !rangeCount || !id || id > g_meshes.size() || !g_meshes[id - 1].mem) return;
     const Mesh& m = g_meshes[id - 1];
+    g_drawUv1 = m.uv1Offset != 0;
     if (d.lightMap && !m.uv1Offset) {  // no uv1: drawn without the lightmap
         Draw3D dn = d;
         dn.lightMap = 0;
@@ -1660,9 +1702,7 @@ void drawMeshRanges(MeshId id, const Draw3D& d, const IndexRange* ranges, uint32
         prepareDraw(d, 0);
     }
     DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem);
-    dkCmdBufBindVtxBuffer(g_cmd, 0, base + (m.dynamic ? (DkGpuAddr)g_ring * m.vertexBytes : 0), m.vertexBytes);
-    if (m.uv1Offset) dkCmdBufBindVtxBuffer(g_cmd, 1, base + m.uv1Offset, m.vertexCount * 8);
-    else dkCmdBufBindVtxBuffer(g_cmd, 1, base, m.vertexBytes);
+    bindMeshStreams(m, d.vertexColors || d.shader);
     dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, base + m.indexOffset);
     for (uint32_t i = 0; i < rangeCount; i++) {
         const uint32_t first = ranges[i].first < m.indexCount ? ranges[i].first : m.indexCount;
@@ -1711,8 +1751,7 @@ void drawMeshInstanced(MeshId id, const Draw3D& d, InstancesId instances) {
     di.shader = 0;
     prepareDraw(di, 2);
     DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem);
-    dkCmdBufBindVtxBuffer(g_cmd, 0, base + (m.dynamic ? (DkGpuAddr)g_ring * m.vertexBytes : 0), m.vertexBytes);
-    dkCmdBufBindVtxBuffer(g_cmd, 1, instanceAddr(*r), r->count * kInstanceBytes);
+    bindMeshStreams(m, d.vertexColors, instanceAddr(*r), r->count * kInstanceBytes);
     dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, base + m.indexOffset);
     dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, m.indexCount, r->count, 0, 0, 0);
     g_stats.drawCalls++;

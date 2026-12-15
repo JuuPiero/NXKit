@@ -251,9 +251,51 @@ float localShadow(int tile, bool point, vec3 N, vec3 L) {
 // the built-in main's baked lightmap: irradiance / pi replacing the hemisphere ambient (x < 0 = none)
 vec3 gLightmap = vec3(-1.0);
 
+// light i at the fragment: direction towards it and its color x falloff x shadow (no N.L). `back`: also where the
+// surface faces away (toon ramps)
+vec3 lightAt(int i, vec3 N, bool back, out vec3 L) {
+    Light li = lights[i];
+    float atten = 1.0;
+    if (li.position.w < 0.5) {
+        L = -li.direction.xyz;
+    } else {
+        vec3 lv = li.position.xyz - vWorld;
+        float d = max(length(lv), 1e-4);
+        L = lv / d;
+        atten = 1.0 / max(pow(d, li.params.y), 0.01);
+        if (li.color.w > 0.0) {
+            float r = d / li.color.w;
+            float w = clamp(1.0 - r * r * r * r, 0.0, 1.0);
+            atten *= w * w;
+        }
+        if (li.position.w > 1.5) atten *= smoothstep(li.direction.w, li.params.x, dot(-L, li.direction.xyz));
+    }
+    if (atten <= 0.0 || (!back && dot(N, L) <= 0.0)) return vec3(0.0);
+    if (extra.x > 0.5) {
+        if (i == int(shadowParams.x)) atten *= shadowFactor(N);
+        else if (li.params.z > -0.5) atten *= localShadow(int(li.params.z), li.position.w < 1.5, N, L);
+    }
+    return li.color.rgb * atten;
+}
+// diffuse environment light / pi around N: the draw's reflection probes, else the sky
+vec3 indirectDiffuse(vec3 N) {
+    if (probe.x < 0.0) return skyIrradiance(N);
+    int i = int(probe.x);
+    vec3 irr = probeLevel(probeTex1, probePos[i].w, panoUv(N), PROBE_LEVELS - 1.0) * probeMax[i].w;
+    if (probe.z > 0.999) return irr;
+    vec3 irr2;
+    if (probe.y >= 0.0) {
+        int j = int(probe.y);
+        irr2 = probeLevel(probeTex2, probePos[j].w, panoUv(N), PROBE_LEVELS - 1.0) * probeMax[j].w;
+    } else {
+        irr2 = skyIrradiance(N);
+    }
+    return mix(irr2, irr, probe.z);
+}
+
 // lit color (linear) of a surface: base color, world normal facing the viewer, metallic, roughness, ambient occlusion
 // of the indirect light (Lambert + GGX for every light, the shadow of one, hemisphere ambient, environment reflection)
-vec3 shadeAO(vec3 baseRgb, vec3 N, float metallic, float roughness, float ao) {
+vec3 shadeAO(vec3 baseRgb, vec3 N, float metallic, float roughness, float ao, float indirect) {
     vec3 V = cameraPos.w > 0.5 ? -cameraDir.xyz : normalize(cameraPos.xyz - vWorld);
     // curved surfaces smaller than a pixel: rougher (three.js geometryRoughness)
     vec3 gn = normalize(vNormal);
@@ -267,35 +309,11 @@ vec3 shadeAO(vec3 baseRgb, vec3 N, float metallic, float roughness, float ao) {
     vec3 energy = 1.0 + f0 * (1.0 / (ab.x + ab.y) - 1.0);  // multiple scattering of the lights' lobe
     vec3 direct = vec3(0.0);
     int n = int(counts.x);
-    int shadowLight = extra.x > 0.5 ? int(shadowParams.x) : -1;
     for (int i = 0; i < n; i++) {
-        Light li = lights[i];
         vec3 L;
-        float atten = 1.0;
-        if (li.position.w < 0.5) {
-            L = -li.direction.xyz;
-        } else {
-            vec3 lv = li.position.xyz - vWorld;
-            float d = max(length(lv), 1e-4);
-            L = lv / d;
-            atten = 1.0 / max(pow(d, li.params.y), 0.01);
-            if (li.color.w > 0.0) {
-                float r = d / li.color.w;
-                float w = clamp(1.0 - r * r * r * r, 0.0, 1.0);
-                atten *= w * w;
-            }
-            if (li.position.w > 1.5) atten *= smoothstep(li.direction.w, li.params.x, dot(-L, li.direction.xyz));
-        }
+        vec3 radiance = lightAt(i, N, false, L) * max(dot(N, L), 0.0);
         float NdL = dot(N, L);
-        if (NdL <= 0.0 || atten <= 0.0) continue;
-        if (i == shadowLight) {
-            atten *= shadowFactor(N);
-            if (atten <= 0.0) continue;
-        } else if (li.params.z > -0.5 && extra.x > 0.5) {
-            atten *= localShadow(int(li.params.z), li.position.w < 1.5, N, L);
-            if (atten <= 0.0) continue;
-        }
-        vec3 radiance = li.color.rgb * (atten * NdL);
+        if (NdL <= 0.0 || dot(radiance, radiance) <= 0.0) continue;
         vec3 H = normalize(L + V);
         float NdH = max(dot(N, H), 0.0), VdH = max(dot(V, H), 0.0);
         vec3 F = fresnel(f0, VdH);
@@ -305,27 +323,22 @@ vec3 shadeAO(vec3 baseRgb, vec3 N, float metallic, float roughness, float ao) {
     }
     vec3 R = reflect(-V, N);
     // indirect light: the sky (hemisphere + environment) or the draw's reflection probes
-    vec3 env, irr;
+    vec3 env, irr = indirectDiffuse(N);
     if (probe.x >= 0.0) {
         int i = int(probe.x);
         env = probeRadiance(probeTex1, probePos[i].w, probeDir(i, R), rough) * probeMax[i].w;
-        irr = probeLevel(probeTex1, probePos[i].w, panoUv(N), PROBE_LEVELS - 1.0) * probeMax[i].w;
         if (probe.z < 0.999) {
-            vec3 env2, irr2;
+            vec3 env2;
             if (probe.y >= 0.0) {
                 int j = int(probe.y);
                 env2 = probeRadiance(probeTex2, probePos[j].w, probeDir(j, R), rough) * probeMax[j].w;
-                irr2 = probeLevel(probeTex2, probePos[j].w, panoUv(N), PROBE_LEVELS - 1.0) * probeMax[j].w;
             } else {
                 env2 = environment(R, rough);
-                irr2 = skyIrradiance(N);
             }
             env = mix(env2, env, probe.z);
-            irr = mix(irr2, irr, probe.z);
         }
     } else {
         env = environment(R, rough);
-        irr = skyIrradiance(N);
     }
     vec3 diffIrr = irr;
     if (gLightmap.x >= 0.0) diffIrr = gLightmap, irr = vec3(0.0);  // a lightmap replaces the environment's diffuse
@@ -336,11 +349,13 @@ vec3 shadeAO(vec3 baseRgb, vec3 N, float metallic, float roughness, float ao) {
     vec3 spec = (env * mix(s0, s1, metallic) + irr * mix(m0, m1, metallic)) * (1.0 - extra.z);
     // specular occlusion (Lagarde, three.js computeSpecularOcclusion)
     float so = ao >= 1.0 ? 1.0 : clamp(pow(NdV + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
-    return direct + ambient * ao + spec * so;
+    return direct + (ambient * ao + spec * so) * indirect;
 }
 // the same without occlusion. Custom mesh programs (gfx3d.h createMeshShader: everything above the built-in material
 // section of this file + the app's code) call it too
-vec3 shade(vec3 baseRgb, vec3 N, float metallic, float roughness) { return shadeAO(baseRgb, N, metallic, roughness, 1.0); }
+vec3 shade(vec3 baseRgb, vec3 N, float metallic, float roughness) { return shadeAO(baseRgb, N, metallic, roughness, 1.0, 1.0); }
+// `occlusion` scales all the indirect light alike (surface shaders' o.Occlusion)
+vec3 shadeOccluded(vec3 baseRgb, vec3 N, float metallic, float roughness, float occlusion) { return shadeAO(baseRgb, N, metallic, roughness, 1.0, occlusion); }
 
 // fog + the output transform: the premultiplied target color
 vec4 finish(vec3 c, float alpha) {
@@ -380,6 +395,7 @@ void main() {
         base *= vec4(toLinear(t.rgb), t.a);
     }
     if (surface.z > 0.0 && base.a < surface.z) discard;
+    if (probe.w > 0.5) base.a = 1.0;  // not blended: alpha only cuts out
     vec3 c;
     if (emission.w > 0.5) {
         c = base.rgb;
@@ -402,7 +418,7 @@ void main() {
             vec4 l = texture(lightMapTex, vUv1);
             gLightmap = l.rgb * l.rgb * (l.a * 16.0);
         }
-        c = shadeAO(base.rgb, N, metallic, rough, ao);
+        c = shadeAO(base.rgb, N, metallic, rough, ao, 1.0);
     }
     vec3 e = emission.rgb;
     if (maps.w > 0.5) e *= toLinear(texture(emissionMap, vUv).rgb);
