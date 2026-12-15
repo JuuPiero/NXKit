@@ -18,7 +18,10 @@ Nintendo Switch homebrew kit (libnx + deko3d) shared by TypeScript engines' Swit
 - Descriptor updates go through the command buffer (`dkCmdBufPushData`) + a descriptor-cache barrier,
   so they are ordered with the draws; samplers are written once by the CPU before the first frame.
 - Per-frame memory (commands, vertex / index streams) is one CPU-uncached block sliced per frame in
-  flight and guarded by a fence; never write a slice whose fence has not signalled.
+  flight and guarded by a fence; never write a slice whose fence has not signalled. The command slice
+  (`Config::commandBytes`, 1 MB) can overflow (~7000 draws): gfx.cpp `addCommandMemory` is the command
+  buffer's `cbAddMem` callback — extra blocks per ring slot, reused from frame to frame, logged once per new
+  maximum. Without it deko3d stalled forever (the app hung with no frame).
 - Images get their own memory blocks with the offset aligned to the layout's alignment.
 - Shaders: GLSL 4.60 compiled by `uam` at build time and embedded as byte arrays (tools/native.ts).
 

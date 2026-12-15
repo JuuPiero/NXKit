@@ -228,6 +228,28 @@ DkMemBlock makeBlock(uint32_t size, uint32_t flags) {
     return dkMemBlockCreate(&m);
 }
 
+// Command memory beyond Config::commandBytes: deko3d asks for more when a frame records more (thousands of draws
+// with their pushed uniforms); without this callback it stopped the app. Blocks are kept per ring slot (the GPU
+// reads them until that frame's fence) and reused by the next frames of the slot.
+std::vector<DkMemBlock> g_cmdExtra[kFrames];
+size_t g_cmdExtraUsed[kFrames] = {};
+uint32_t g_cmdExtraLogged = 0;
+void addCommandMemory(void*, DkCmdBuf cb, size_t minReq) {
+    std::vector<DkMemBlock>& list = g_cmdExtra[g_ring];
+    size_t& used = g_cmdExtraUsed[g_ring];
+    const uint32_t want = alignUp((uint32_t)(minReq > g_cfg.commandBytes ? minReq : g_cfg.commandBytes), DK_MEMBLOCK_ALIGNMENT);
+    while (used < list.size() && dkMemBlockGetSize(list[used]) < want) used++;
+    if (used == list.size()) list.push_back(makeBlock(want, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached));
+    DkMemBlock b = list[used++];
+    dkCmdBufAddMemory(cb, b, 0, (uint32_t)dkMemBlockGetSize(b));
+    if ((uint32_t)used > g_cmdExtraLogged) {
+        g_cmdExtraLogged = (uint32_t)used;
+        char line[128];
+        snprintf(line, sizeof line, "gfx: a frame needed %u more block(s) of command memory (Config::commandBytes %u KB)", (unsigned)used, (unsigned)(g_cfg.commandBytes >> 10));
+        platform::log(line);
+    }
+}
+
 // image memory: its own block, offset aligned for the layout
 bool makeImage(DkImage* img, DkMemBlock* mem, const DkImageLayout& layout) {
     uint32_t size = (uint32_t)dkImageLayoutGetSize(&layout);
@@ -515,6 +537,7 @@ bool init(const Config& c) {
     g_dynMem = makeBlock(kFrames * g_slice, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     DkCmdBufMaker cm;
     dkCmdBufMakerDefaults(&cm, g_dev);
+    cm.cbAddMem = addCommandMemory;
     g_cmd = dkCmdBufCreate(&cm);
 
     g_descMem = makeBlock((kMaxTextures + 1 + kSamplers) * sizeof(DkImageDescriptor), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
@@ -561,6 +584,10 @@ void shutdown() {
         if (g_tex[i].used) destroyTexture((TextureId)(i + 1));
     dkQueueDestroy(g_queue);
     dkCmdBufDestroy(g_cmd);
+    for (std::vector<DkMemBlock>& list : g_cmdExtra) {
+        for (DkMemBlock b : list) dkMemBlockDestroy(b);
+        list.clear();
+    }
     if (g_shotMem) dkMemBlockDestroy(g_shotMem);
     for (size_t i = 0; i < g_meshes.size(); i++)
         if (g_meshes[i].mem) dkMemBlockDestroy(g_meshes[i].mem);
@@ -690,6 +717,7 @@ void beginFrame() {
     uint32_t cmdBytes = alignUp(g_cfg.commandBytes, 256), vtxBytes = alignUp(g_cfg.vertexBytes, 256);
     dkCmdBufClear(g_cmd);
     dkCmdBufAddMemory(g_cmd, g_dynMem, (uint32_t)g_ring * g_slice, cmdBytes);
+    g_cmdExtraUsed[g_ring] = 0;
     g_vtx = (Vertex*)(cpu + cmdBytes);
     g_idx = (uint16_t*)(cpu + cmdBytes + vtxBytes);
     g_vtxUsed = g_idxUsed = g_batchVertex = g_batchIndex = 0;
