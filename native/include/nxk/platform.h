@@ -18,6 +18,9 @@ void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void setLogFile(const char* path);
 bool readFile(const char* path, std::vector<uint8_t>& out);  // "romfs:/..." or "sdmc:/..."
 bool writeFile(const char* path, const void* data, size_t size);
+// battery charge 0..1 (-1 = unknown) and whether a charger is connected (psm)
+float batteryLevel();
+bool charging();
 // recent log lines (an on-screen overlay may show them)
 const std::vector<std::string>& recentLog();
 

@@ -10,13 +10,33 @@ namespace platform {
 
 static std::vector<std::string> g_recent;
 static std::string g_logFile;
-static bool g_romfs = false;
+static bool g_romfs = false, g_psm = false, g_psmTried = false;
+
+static bool psm() {
+    if (!g_psmTried) {
+        g_psmTried = true;
+        g_psm = R_SUCCEEDED(psmInitialize());
+    }
+    return g_psm;
+}
+
+float batteryLevel() {
+    u32 percent = 0;
+    return psm() && R_SUCCEEDED(psmGetBatteryChargePercentage(&percent)) ? (float)percent / 100.0f : -1.0f;
+}
+
+bool charging() {
+    PsmChargerType type = PsmChargerType_Unconnected;
+    return psm() && R_SUCCEEDED(psmGetChargerType(&type)) && type != PsmChargerType_Unconnected;
+}
 
 void init() {
     if (!g_romfs) g_romfs = R_SUCCEEDED(romfsInit());
 }
 
 void shutdown() {
+    if (g_psm) psmExit();
+    g_psm = g_psmTried = false;
     if (g_romfs) romfsExit();
     g_romfs = false;
 }

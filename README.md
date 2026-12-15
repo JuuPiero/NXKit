@@ -45,7 +45,9 @@ native/include/nxk/   header C++
                probe2 / probeWeight: box projection, trộn hai probe hoặc probe với sky);
                vẽ từng phần mesh (IndexRange: drawMeshRanges / drawShadowCasterRanges vẽ nhiều đoạn index với một lần
                đặt vật liệu — static batching); ma trận lật gương (định thức âm) tự đảo mặt trước
-  input.h      nút / cần analog / cảm ứng, input kịch bản (addReplay)
+  input.h      nút / cần analog / cảm ứng, input kịch bản (addReplay), rung HD (vibrate: dải trầm / dải cao, giữ đến khi
+               đổi; tay cầm nối sau cũng nhận)
+  keyboard.h   bàn phím hệ thống (swkbd, chặn app đến khi đóng): chữ ban đầu, gợi ý, giới hạn, số, mật khẩu, nhiều dòng
   audio.h      xuất âm thanh: audout 48 kHz stereo s16, luồng riêng gọi hàm trộn của app cho từng buffer
   net.h        mạng (socket BSD của libnx): TCP / UDP không chặn, WebSocket (client + server), HTTP/1.1 client
                (chỉ http:// / ws://), cập nhật mỗi frame bằng update()

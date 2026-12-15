@@ -22,6 +22,41 @@ int g_touchCount = 0;
 std::vector<Range> g_replay;
 uint32_t g_frame = 0;
 
+// the player's vibration motors by controller style (a pair per style, single Joy-Cons one)
+struct Rumble {
+    HidNpadIdType id;
+    HidNpadStyleTag style;
+    int count;
+    HidVibrationDeviceHandle handles[2];
+    bool ok;
+};
+Rumble g_rumble[] = {
+    {HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld, 2, {}, false},
+    {HidNpadIdType_No1, HidNpadStyleTag_NpadFullKey, 2, {}, false},
+    {HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual, 2, {}, false},
+    {HidNpadIdType_No1, HidNpadStyleTag_NpadJoyLeft, 1, {}, false},
+    {HidNpadIdType_No1, HidNpadStyleTag_NpadJoyRight, 1, {}, false},
+};
+bool g_rumbleInit = false;
+float g_low = 0, g_high = 0;
+uint32_t g_rumbleStyles = 0;  // the styles connected when the values were last sent
+
+uint32_t connectedStyles() {
+    return hidGetNpadStyleSet(HidNpadIdType_No1) | hidGetNpadStyleSet(HidNpadIdType_Handheld);
+}
+
+void sendRumble() {
+    if (!g_rumbleInit) {
+        g_rumbleInit = true;
+        for (Rumble& r : g_rumble) r.ok = R_SUCCEEDED(hidInitializeVibrationDevices(r.handles, r.count, r.id, r.style));
+    }
+    g_rumbleStyles = connectedStyles();
+    HidVibrationValue v[2];
+    v[0] = v[1] = {g_low, 160.0f, g_high, 320.0f};
+    for (Rumble& r : g_rumble)
+        if (r.ok && (hidGetNpadStyleSet(r.id) & r.style)) hidSendVibrationValues(r.handles, v, r.count);
+}
+
 }  // namespace
 
 void init() {
@@ -35,6 +70,7 @@ void init() {
 void update() {
     g_frame++;
     g_prev = g_held;
+    if ((g_low > 0 || g_high > 0) && connectedStyles() != g_rumbleStyles) sendRumble();  // a controller came or left
     if (!g_replay.empty()) {
         g_held = 0;
         g_touchCount = 0;
@@ -71,6 +107,15 @@ void stick(int index, float* x, float* y) {
     int i = index ? 1 : 0;
     *x = g_sticks[i][0];
     *y = g_sticks[i][1];
+}
+
+void vibrate(float low, float high) {
+    low = low > 0 ? (low < 1 ? low : 1) : 0;
+    high = high > 0 ? (high < 1 ? high : 1) : 0;
+    if (low == g_low && high == g_high) return;
+    g_low = low;
+    g_high = high;
+    sendRumble();
 }
 
 int touchCount() { return g_touchCount; }

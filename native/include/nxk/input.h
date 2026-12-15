@@ -30,6 +30,10 @@ void stick(int index, float* x, float* y);
 int touchCount();
 Touch touch(int i);
 
+// rumble of the player's controllers (HD rumble: low = the strong ~160 Hz band, high = the light ~320 Hz one), 0..1.
+// Keeps going until changed; controllers connected later get it too. 0, 0 stops.
+void vibrate(float low, float high);
+
 // tests: from frame `from` to `to` (inclusive) the given buttons are held / a touch at x, y;
 // replaces the hardware while any range is set
 void addReplay(int from, int to, uint32_t buttons, float touchX = -1, float touchY = -1);
