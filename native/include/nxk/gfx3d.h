@@ -89,11 +89,22 @@ struct OutputTransform {
     TextureId curve = 0;           // 256 x 1 texture: x = linear value 0..1 -> display value per channel (0: sRGB encoding)
     float colorFilter[3] = {1, 1, 1};  // after the curve
     float saturation = 1;
-    float vignette = 0;            // intensity (0 = off)
+    float vignette = 0;            // URP intensity (0 = off; the radius scale is 3 x this)
     float vignetteSmoothness = 0.2f;
     float vignetteCenter[2] = {0.5f, 0.5f};
     float vignetteColor[3] = {0, 0, 0};
     bool vignetteRounded = false;
+    // ---- postProcess only (the HDR composite; mesh_fsh's direct output ignores them)
+    // grading LUT: a strip of lutSize slices (lutSize² x lutSize RGBA8: red along x inside a slice, green along y
+    // from row 0, blue = slice) indexed by the ARRI LogC encoding of the linear color (exposure and bloom applied),
+    // texels = the graded linear color sRGB-encoded. Replaces the curve, color filter and saturation
+    TextureId lut = 0;
+    int lutSize = 32;
+    float chromaticAberration = 0;              // URP intensity (0 = off)
+    float distortion[4] = {1, 1, 1, 0};         // URP lens distortion: theta (or 1 / theta), sigma, 1 / scale, intensity x 100 (0 = off)
+    float distortionCenter[4] = {0, 0, 1, 1};   // center x 2 - 1 (y up), x / y multipliers
+    float grain[3] = {0, 0.8f, 1};              // film grain: intensity (0 = off), response, cell size in pixels
+    float time = 0;                             // seconds (grain animation)
 };
 
 struct View3D {

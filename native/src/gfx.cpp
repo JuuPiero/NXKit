@@ -162,7 +162,7 @@ size_t g_meshBytes = 0;
 constexpr uint32_t kFrameUboSize = 4096;  // mesh_fsh.glsl Frame (3184 bytes)
 constexpr uint32_t kDrawUboSize = 256;    // Draw (208 bytes)
 constexpr uint32_t kShadowUboSize = 256;  // shadow_vsh.glsl Shadow (128 bytes)
-constexpr uint32_t kPostUboSize = 512;    // post_fsh.glsl Post (464 bytes)
+constexpr uint32_t kPostUboSize = 768;    // post_fsh.glsl Post (544 bytes)
 DkMemBlock g_ubo3dMem = nullptr;          // Frame, Draw, Shadow, Post
 // app mesh programs (createMeshShader): their block (binding 2 of both stages, pushed per draw)
 struct MeshShader {
@@ -1017,6 +1017,11 @@ struct PostUbo {
     float fogLightColor[4];   // w = history valid
     float fogTexel[4];        // 1 / size, size of the fog image
     float zParams[4];         // projection [10], [14], 1 = orthographic
+    float grade[4];           // LUT on, LUT size, time, target height
+    float chroma[4];          // chromatic aberration intensity
+    float distortion[4];      // URP _Distortion
+    float distortionCenter[4];
+    float grain[4];           // intensity, response, cell size
 };
 static_assert(sizeof(PostUbo) <= kPostUboSize, "Post UBO");
 static_assert(sizeof(DrawUbo) <= kDrawUboSize, "Draw UBO");
@@ -1164,7 +1169,7 @@ void begin3D(const View3D& v) {
     const OutputTransform& o = v.output;
     u.outParams[0] = o.saturation;
     u.outParams[1] = v.hdr ? 2.0f : o.curve ? 1.0f : 0.0f;
-    u.outParams[2] = o.vignette;
+    u.outParams[2] = o.vignette * 3.0f;  // URP: intensity x 3
     u.outParams[3] = o.vignetteSmoothness;
     set3(u.colorFilter, o.colorFilter, o.vignetteRounded ? 1.0f : 0.0f);
     set3(u.vignetteColor, o.vignetteColor, g_targetH > 0 ? (float)g_targetW / (float)g_targetH : 1.0f);
@@ -1768,7 +1773,7 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
     memset(&u, 0, sizeof u);
     u.outParams[0] = o.saturation;
     u.outParams[1] = o.curve ? 1.0f : 0.0f;
-    u.outParams[2] = o.vignette;
+    u.outParams[2] = o.vignette * 3.0f;  // URP: intensity x 3
     u.outParams[3] = o.vignetteSmoothness;
     set3(u.colorFilter, o.colorFilter, o.vignetteRounded ? 1.0f : 0.0f);
     set3(u.vignetteColor, o.vignetteColor, th > 0 ? (float)tw / (float)th : 1.0f);
@@ -1782,6 +1787,17 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
     u.bloomParams[2] = bloom.clamp;
     u.bloomParams[3] = bloom.scatter < 0 ? 0 : bloom.scatter > 1 ? 1 : bloom.scatter;
     for (int i = 0; i < 3; i++) u.bloomTint[i] = bloom.tint[i] * bloom.intensity;
+    const bool lut = o.lut && o.lut <= g_tex.size() && g_tex[o.lut - 1].used && o.lutSize > 1;
+    u.grade[0] = lut ? 1.0f : 0.0f;
+    u.grade[1] = (float)o.lutSize;
+    u.grade[2] = o.time;
+    u.grade[3] = (float)th;
+    u.chroma[0] = o.chromaticAberration;
+    memcpy(u.distortion, o.distortion, sizeof u.distortion);
+    memcpy(u.distortionCenter, o.distortionCenter, sizeof u.distortionCenter);
+    u.grain[0] = o.grain[0];
+    u.grain[1] = o.grain[1];
+    u.grain[2] = o.grain[2] > 0.5f ? o.grain[2] : 0.5f;
 
     // fixed state of every post pass: no vertices, no depth / stencil, no blending, the post shaders
     DkShader const* shaders[] = {&g_postVsh, &g_postFsh};
@@ -1802,6 +1818,8 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
     DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize + kDrawUboSize + kShadowUboSize;
     dkCmdBufBindUniformBuffer(g_cmd, DkStage_Fragment, 0, ubo, kPostUboSize);
     bindTex3D(2, o.curve);
+    if (lut) dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 6, dkMakeTextureHandle(o.lut, samplerIndex(Filter::Linear, Wrap::Clamp)));
+    else bindTex3D(6, g_white);
 
     // (no Tex reference: creating textures below may grow g_tex)
     const int srcW = g_tex[hdr - 1].w, srcH = g_tex[hdr - 1].h;

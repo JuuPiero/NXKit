@@ -1,8 +1,9 @@
 #version 460
 // NXKit post-processing (gfx3d.h postProcess): bloom chain passes and the final composite.
 // mode 0 = prefilter (4 bilinear taps = a 4 x 4 box, clamp, soft-knee threshold), 1 = downsample (dual Kawase),
-// 2 = upsample (9-tap tent of the lower level mixed with this level by scatter), 3 = composite (hdr + bloom,
-// then the output transform like mesh_fsh), 4 = FXAA (an LDR image into the target); automatic exposure:
+// 2 = upsample (9-tap tent of the lower level mixed with this level by scatter), 3 = composite (lens distortion,
+// chromatic aberration, hdr + bloom,
+// then the output transform like mesh_fsh or the grading LUT + vignette + film grain), 4 = FXAA (an LDR image into the target); automatic exposure:
 // 5 = log luminance (64 x 64, center weighted), 6 = 4 x 4 average, 7 = adaptation (1 x 1, secondTex = last frame's);
 // volumetric fog: 8 = march (half resolution), 9 = temporal (secondTex = history), 10 = composite (blended into the HDR
 // image: rgb = in-scattered light, a = transmittance).
@@ -16,6 +17,7 @@ layout (binding = 2) uniform sampler2D curveTex;
 layout (binding = 3) uniform sampler2D exposureTex;  // 1 x 1: adapted exposure in stops (red)
 layout (binding = 4) uniform sampler2D depthTex;     // fog: the HDR image's depth (clip z 0..1)
 layout (binding = 5) uniform sampler2DShadow shadowTex;  // fog: the main light's shadow map
+layout (binding = 6) uniform sampler2D lutTex;       // composite: grading LUT strip (OutputTransform::lut)
 
 layout (std140, binding = 0) uniform Post {
     vec4 texel;         // 1 / source size xy, z = mode
@@ -39,6 +41,11 @@ layout (std140, binding = 0) uniform Post {
     vec4 fogLightColor;  // w = history valid
     vec4 fogTexel;       // 1 / size, size of the fog image
     vec4 zParams;        // projection [10], [14], 1 = orthographic
+    vec4 grade;          // composite: 1 = grading LUT, LUT size, time (s), target height
+    vec4 chroma;         // chromatic aberration intensity
+    vec4 distortion;     // URP lens distortion: theta (1 / theta), sigma, 1 / scale, intensity x 100
+    vec4 distortionCenter;  // center x 2 - 1 (y up), x / y multipliers
+    vec4 grain;          // film grain: intensity, response, cell size (px)
 };
 
 // clip y up = texture row 0 (render targets): uv (0, 0) = top left
@@ -79,6 +86,51 @@ vec3 outputTransform(vec3 c) {
         c *= mix(vignetteColor.rgb, vec3(1.0), f);
     }
     return clamp(c, 0.0, 1.0);
+}
+
+// ---- composite with a grading LUT (OutputTransform::lut) and lens effects (URP's Uber pass order)
+
+// URP's DistortUV on y-up coordinates (uv (0, 0) = top left here)
+vec2 lensUv(vec2 uvTop) {
+    if (distortion.w == 0.0) return uvTop;
+    vec2 uv = vec2(uvTop.x, 1.0 - uvTop.y);
+    uv = (uv - 0.5) * distortion.z + 0.5;
+    vec2 ruv = distortionCenter.zw * (uv - 0.5 - distortionCenter.xy);
+    float ru = max(length(ruv), 1e-5);
+    if (distortion.w > 0.0) ru = tan(ru * distortion.x) / (ru * distortion.y);
+    else ru = (1.0 / ru) * distortion.x * atan(ru * distortion.y);
+    uv = uv + ruv * (ru - 1.0);
+    return vec2(uv.x, 1.0 - uv.y);
+}
+float logC(float x) { return x > 0.011361 ? 0.244161 * log2(5.555556 * x + 0.047996) * 0.30103 + 0.386036 : 5.301883 * x + 0.092819; }
+vec3 toLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
+vec3 lutLookup(vec3 c) {
+    float n = grade.y;
+    vec3 uvw = clamp(vec3(logC(c.r), logC(c.g), logC(c.b)), 0.0, 1.0) * (n - 1.0);
+    float slice = floor(uvw.z);
+    float f = uvw.z - slice;
+    vec2 xy = vec2((uvw.x + 0.5 + slice * n) / (n * n), (uvw.y + 0.5) / n);
+    vec3 a = texture(lutTex, xy).rgb;
+    vec3 b = texture(lutTex, xy + vec2(1.0 / n, 0.0)).rgb;
+    return mix(a, b, f);
+}
+float grainHash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+vec3 gradedOutput(vec3 c) {
+    c = toLinear(lutLookup(max(c, vec3(0.0))));
+    if (outParams.z > 0.0) {
+        vec2 uv = gl_FragCoord.xy * viewportInfo.zw;
+        vec2 d = abs(uv - viewportInfo.xy) * outParams.z;
+        if (colorFilter.w > 0.5) d.x *= vignetteColor.w;
+        float f = pow(clamp(1.0 - dot(d, d), 0.0, 1.0), outParams.w * 5.0 + 1e-4);
+        c *= mix(vignetteColor.rgb, vec3(1.0), f);
+    }
+    if (grain.x > 0.0) {
+        vec2 g = floor(vec2(gl_FragCoord.x, grade.w - gl_FragCoord.y) / grain.z);
+        float n = grainHash(g + fract(grade.z * 7.0) * 113.0) * 2.0 - 1.0;
+        float resp = mix(1.0, 1.0 - clamp(dot(clamp(c, 0.0, 1.0), vec3(0.2126729, 0.7151522, 0.072175)), 0.0, 1.0), grain.y);
+        c += c * n * grain.x * resp;
+    }
+    return toSrgb(clamp(c, 0.0, 1.0));
 }
 
 vec3 tap(vec2 uv) { return texture(srcTex, uv).rgb; }
@@ -202,9 +254,16 @@ void main() {
         // a thin near object between far texels: every weight underflows — the closest depth's texel, not black
         outColor = wsum > 1e-20 ? sum / wsum : nearest;
     } else {
-        vec4 h = texture(srcTex, vUv);
-        vec3 c = h.rgb * exposureScale();
-        if (bloomTint.w > 0.5) c += texture(secondTex, vUv).rgb * bloomTint.rgb;
-        outColor = vec4(outputTransform(c), 1.0);
+        vec2 uv = lensUv(vUv);
+        vec3 c;
+        if (chroma.x > 0.0) {
+            vec2 dir = (uv - 0.5) * chroma.x * 0.05;
+            c = vec3(texture(srcTex, uv - dir).r, texture(srcTex, uv).g, texture(srcTex, uv + dir).b);
+        } else {
+            c = texture(srcTex, uv).rgb;
+        }
+        c *= exposureScale();
+        if (bloomTint.w > 0.5) c += texture(secondTex, uv).rgb * bloomTint.rgb;
+        outColor = vec4(grade[0] > 0.5 ? gradedOutput(c) : outputTransform(c), 1.0);
     }
 }
