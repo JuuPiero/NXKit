@@ -55,6 +55,9 @@ struct Light3D {
     float decay = 2;                  // point / spot: distance falloff exponent
     float spotOuter = 0.5f;           // spot: half angle of the cone (radians)
     float spotInner = 0.4f;           // spot: half angle of the full-intensity core
+    // point / spot shadows: first tile of View3D::localShadowTiles (spot: 1 tile, point: 6 = faces +X -X +Y -Y +Z -Z),
+    // -1 = none
+    int shadowTile = -1;
 };
 constexpr int kMaxLights3D = 16;
 
@@ -67,6 +70,17 @@ struct Shadow3D {
     float depthBias = 0.0005f; // compared depth offset (clip z)
     bool soft = true;          // 3 x 3 filtered taps, else one
 };
+
+// one tile of the point / spot shadow atlas (View3D::localShadowMap)
+struct ShadowTile3D {
+    float matrix[16];             // world -> the tile's clip space (the shadow pass's viewProjection)
+    float rect[4] = {0, 0, 1, 1}; // where the tile is in the atlas: x, y, width, height (0..1, y down like the viewport)
+    float strength = 1;           // 0..1
+    float normalBias = 0.05f;     // receiver offset along its normal (world units)
+    float depthBias = 0.02f;      // receiver offset towards the light (world units)
+    bool soft = true;             // 3 x 3 filtered taps, else one
+};
+constexpr int kMaxShadowTiles3D = 16;
 
 // how the final linear color becomes display values
 struct OutputTransform {
@@ -100,6 +114,11 @@ struct View3D {
     OutputTransform output;
     bool hdr = false;  // write linear color (an RGBA16F target for postProcess) instead of the output transform
     Shadow3D shadow;
+    // point / spot shadows: one atlas (createShadowMap) of tiles rendered by shadow passes with a viewport
+    // (ShadowPass3D::viewport); lights name their first tile (Light3D::shadowTile)
+    TextureId localShadowMap = 0;
+    int localShadowTileCount = 0;
+    ShadowTile3D localShadowTiles[kMaxShadowTiles3D];
     int lightCount = 0;
     Light3D lights[kMaxLights3D];
 };
@@ -153,6 +172,14 @@ TextureId createShadowMap(int size);
 
 // draws depth only into `map`; the caller begins its next target afterwards (gfx::beginTarget)
 void beginShadowPass(TextureId map, const float viewProjection[16], float slopeBias = 2.0f, float constantBias = 2.0f);
+// a pass into part of the map (atlas tiles of point / spot lights)
+struct ShadowPass3D {
+    int viewport[4] = {0, 0, 0, 0};  // x, y, width, height in texels (y down); width 0 = the whole map
+    bool clear = true;               // clears the WHOLE map first (give it to the first tile of a frame only)
+    bool depthClamp = true;          // casters before the near plane flattened onto it (directional maps); off for perspective
+    float slopeBias = 2.0f, constantBias = 2.0f;
+};
+void beginShadowPass(TextureId map, const float viewProjection[16], const ShadowPass3D& pass);
 void drawShadowCaster(MeshId mesh, const float model[16], Cull cull = Cull::Back);
 // every instance of an uploadInstances id (instancing below)
 void drawShadowCasterInstanced(MeshId mesh, uint32_t instances, Cull cull = Cull::Back);

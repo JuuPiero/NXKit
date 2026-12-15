@@ -156,7 +156,7 @@ struct Mesh {
 };
 std::vector<Mesh> g_meshes;  // index = id - 1
 size_t g_meshBytes = 0;
-constexpr uint32_t kFrameUboSize = 2048;  // mesh_fsh.glsl Frame (1632 bytes)
+constexpr uint32_t kFrameUboSize = 4096;  // mesh_fsh.glsl Frame (3184 bytes)
 constexpr uint32_t kDrawUboSize = 256;    // Draw (176 bytes)
 constexpr uint32_t kShadowUboSize = 256;  // shadow_vsh.glsl Shadow (128 bytes)
 constexpr uint32_t kPostUboSize = 256;    // post_fsh.glsl Post (112 bytes)
@@ -172,6 +172,7 @@ DkMemBlock g_meshShaderUbo = nullptr;
 bool g_in3D = false, g_inShadow = false;
 Cull g_shadowCull = Cull::None;
 bool g_shadowInstanced = false;  // shadow pass: shadowi_vsh + its attributes bound (else shadow_vsh)
+bool g_shadowClamp = true;       // shadow pass: depth clamp (directional maps)
 // uploadInstances: a ring of kFrames slices (allocated at the first upload), this frame's runs
 constexpr uint32_t kInstanceBytes = 80;  // 16 floats of matrix + 4 of color
 DkMemBlock g_instMem = nullptr;
@@ -892,6 +893,8 @@ struct FrameUbo {
     float lights[kMaxLights3D][16];
     float shadowMatrix[16], shadowParams[4], shadowParams2[4];
     float view[16], projection[16];
+    float localShadowInfo[4];
+    float tileMatrix[kMaxShadowTiles3D][16], tileRect[kMaxShadowTiles3D][4], tileParams[kMaxShadowTiles3D][4];
 };
 static_assert(sizeof(FrameUbo) <= kFrameUboSize, "Frame UBO");
 struct DrawUbo {
@@ -1073,6 +1076,26 @@ void begin3D(const View3D& v) {
         set3(L + 8, d, cosf(l.spotOuter));
         L[12] = cosf(l.spotInner < l.spotOuter ? l.spotInner : l.spotOuter * 0.999f);
         L[13] = l.decay;
+        L[14] = -1;
+    }
+    // point / spot shadow tiles
+    const bool local = v.localShadowMap && v.localShadowMap <= g_tex.size() && g_tex[v.localShadowMap - 1].used && g_tex[v.localShadowMap - 1].depth;
+    const int tiles = local ? (v.localShadowTileCount < 0 ? 0 : v.localShadowTileCount > kMaxShadowTiles3D ? kMaxShadowTiles3D : v.localShadowTileCount) : 0;
+    u.localShadowInfo[0] = local ? 1.0f / (float)g_tex[v.localShadowMap - 1].w : 0;
+    u.localShadowInfo[1] = (float)tiles;
+    for (int i = 0; i < tiles; i++) {
+        const ShadowTile3D& t = v.localShadowTiles[i];
+        memcpy(u.tileMatrix[i], t.matrix, sizeof u.tileMatrix[i]);
+        memcpy(u.tileRect[i], t.rect, sizeof u.tileRect[i]);
+        u.tileParams[i][0] = t.strength;
+        u.tileParams[i][1] = t.normalBias;
+        u.tileParams[i][2] = t.depthBias;
+        u.tileParams[i][3] = t.soft ? 1.0f : 0.0f;
+    }
+    for (int i = 0; i < n; i++) {
+        const Light3D& l = v.lights[i];
+        const int faces = l.type == LightType::Point ? 6 : l.type == LightType::Spot ? 1 : 0;
+        if (faces && l.shadowTile >= 0 && l.shadowTile + faces <= tiles) u.lights[i][14] = (float)l.shadowTile;
     }
     const Shadow3D& sh = v.shadow;
     const bool shadow = sh.map && sh.map <= g_tex.size() && g_tex[sh.map - 1].used && g_tex[sh.map - 1].depth && sh.light >= 0 && sh.light < n;
@@ -1098,6 +1121,9 @@ void begin3D(const View3D& v) {
     bindTex3D(2, o.curve);
     // slot 3: the shadow map through the compare sampler (unread without a shadow: any depth-less handle will do)
     dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 3, dkMakeTextureHandle(shadow ? sh.map : g_white, shadow ? kShadowSampler : 0));
+    // slot 12 (after the app programs' 4..11): the point / spot shadow atlas
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 4 + kMeshShaderTextures,
+                        dkMakeTextureHandle(tiles ? v.localShadowMap : g_white, tiles ? kShadowSampler : 0));
     fullScissor();
     g_boundValid = false;
 
@@ -1353,6 +1379,13 @@ TextureId createShadowMap(int size) {
 }
 
 void beginShadowPass(TextureId map, const float viewProjection[16], float slopeBias, float constantBias) {
+    ShadowPass3D p;
+    p.slopeBias = slopeBias;
+    p.constantBias = constantBias;
+    beginShadowPass(map, viewProjection, p);
+}
+
+void beginShadowPass(TextureId map, const float viewProjection[16], const ShadowPass3D& pass) {
     if (!g_inFrame || !map || map > g_tex.size() || !g_tex[map - 1].used || !g_tex[map - 1].depth) return;
     if (g_in3D) end3D();
     if (g_inShadow) endShadowPass();
@@ -1364,10 +1397,16 @@ void beginShadowPass(TextureId map, const float viewProjection[16], float slopeB
     dkCmdBufBindRenderTargets(g_cmd, nullptr, 0, &ds);
     g_targetW = t.w;
     g_targetH = t.h;
-    DkViewport vp = {0.0f, 0.0f, (float)t.w, (float)t.h, 0.0f, 1.0f};
-    dkCmdBufSetViewports(g_cmd, 0, &vp, 1);
     fullScissor();
-    dkCmdBufClearDepthStencil(g_cmd, true, 1.0f, 0, 0);
+    if (pass.clear) dkCmdBufClearDepthStencil(g_cmd, true, 1.0f, 0, 0);
+    const bool tile = pass.viewport[2] > 0 && pass.viewport[3] > 0;
+    DkViewport vp = {0.0f, 0.0f, (float)t.w, (float)t.h, 0.0f, 1.0f};
+    if (tile) vp = {(float)pass.viewport[0], (float)pass.viewport[1], (float)pass.viewport[2], (float)pass.viewport[3], 0.0f, 1.0f};
+    dkCmdBufSetViewports(g_cmd, 0, &vp, 1);
+    if (tile) {
+        DkScissor sc = {(uint32_t)pass.viewport[0], (uint32_t)pass.viewport[1], (uint32_t)pass.viewport[2], (uint32_t)pass.viewport[3]};
+        dkCmdBufSetScissors(g_cmd, 0, &sc, 1);
+    }
     DkShader const* shaders[] = {&g_shadowVsh, &g_shadowFsh};
     dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
     DkVtxAttribState attrib = {};
@@ -1382,12 +1421,13 @@ void beginShadowPass(TextureId map, const float viewProjection[16], float slopeB
     dss.depthCompareOp = DkCompareOp_Lequal;
     dss.stencilTestEnable = 0;
     dkCmdBufBindDepthStencilState(g_cmd, &dss);
-    dkCmdBufSetDepthBias(g_cmd, constantBias, 0.0f, slopeBias);
+    dkCmdBufSetDepthBias(g_cmd, pass.constantBias, 0.0f, pass.slopeBias);
     DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize + kDrawUboSize;
     dkCmdBufPushConstants(g_cmd, ubo, kShadowUboSize, 0, 64, viewProjection);
     dkCmdBufBindUniformBuffer(g_cmd, DkStage_Vertex, 0, ubo, kShadowUboSize);
     g_inShadow = true;
     g_shadowInstanced = false;
+    g_shadowClamp = pass.depthClamp;
     g_shadowCull = (Cull)0xFF;  // rasterizer state bound by the first caster
 }
 
@@ -1413,7 +1453,7 @@ static void bindShadowCull(Cull cull) {
     dkRasterizerStateDefaults(&rs);
     rs.cullMode = cull == Cull::Back ? DkFace_Back : cull == Cull::Front ? DkFace_Front : DkFace_None;
     rs.frontFace = DkFrontFace_CCW;
-    rs.depthClampEnable = 1;  // casters in front of the light's near plane still occlude (pancaking)
+    rs.depthClampEnable = g_shadowClamp ? 1 : 0;  // casters in front of the light's near plane still occlude (pancaking)
     rs.depthBiasEnableMask = DkPolygonFlag_Fill;
     dkCmdBufBindRasterizerState(g_cmd, &rs);
     g_shadowCull = cull;

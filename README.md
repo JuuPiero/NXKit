@@ -26,7 +26,8 @@ native/include/nxk/   header C++
                metallic / roughness (Lambert + GGX), đèn directional / point / spot, ambient bán cầu, phản chiếu
                panorama môi trường, trời (panorama hoặc gradient), fog tuyến tính, output transform (curve LUT,
                color filter, saturation, vignette); begin3D / drawMesh / end3D rồi vẽ 2D tiếp; shadow map (depth
-               float, pass riêng beginShadowPass / drawShadowCaster, PCF 3 x 3 cho một đèn); HDR + bloom
+               float, pass riêng beginShadowPass / drawShadowCaster, PCF 3 x 3 cho một đèn; đèn point / spot: một atlas
+               `localShadowMap` gồm các ô `ShadowTile3D`, vẽ bằng ShadowPass3D có viewport, point = 6 mặt cube); HDR + bloom
                (render texture RGBA16F, postProcess: threshold mềm, downsample / upsample nửa độ phân giải, ghép
                rồi output transform, FXAA tuỳ chọn); chương trình mesh của app (createMeshShader: vertex + fragment
                của uam, ghép từ phần trên `void main` của mesh_vsh.glsl / mesh_fsh.glsl — có `shade` = ánh sáng của

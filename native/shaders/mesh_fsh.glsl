@@ -15,6 +15,7 @@ layout (binding = 0) uniform sampler2D baseMap;
 layout (binding = 1) uniform sampler2D envTex;
 layout (binding = 2) uniform sampler2D curveTex;
 layout (binding = 3) uniform sampler2DShadow shadowTex;
+layout (binding = 12) uniform sampler2DShadow localShadowTex;  // point / spot shadow atlas (after app textures 4..11)
 
 struct Light {
     vec4 position;
@@ -43,6 +44,10 @@ layout (std140, binding = 0) uniform Frame {
     vec4 shadowParams2; // depth bias, soft
     mat4 frameView;       // world -> view
     mat4 frameProjection; // view -> clip
+    vec4 localShadowInfo; // 1 / atlas size, tile count
+    mat4 tileMatrix[16];  // world -> clip of each atlas tile
+    vec4 tileRect[16];    // atlas uv rect: x, y, width, height
+    vec4 tileParams[16];  // strength, normal bias, depth bias (towards the light), soft
 };
 layout (std140, binding = 1) uniform Draw {
     mat4 model;
@@ -134,6 +139,35 @@ float shadowFactor(vec3 N) {
     return mix(1.0, s, shadowParams.y);
 }
 
+// 1 = lit, 0 = in shadow: a point / spot light's atlas tile (point: the cube face of the major axis, faces +X -X +Y -Y
+// +Z -Z); L = towards the light
+float localShadow(int tile, bool point, vec3 N, vec3 L) {
+    if (point) {
+        vec3 a = abs(L);
+        tile += a.x >= a.y && a.x >= a.z ? (L.x < 0.0 ? 0 : 1) : a.y >= a.z ? (L.y < 0.0 ? 2 : 3) : (L.z < 0.0 ? 4 : 5);
+    }
+    vec4 prm = tileParams[tile];
+    vec4 p = tileMatrix[tile] * vec4(vWorld + N * prm.y + L * prm.z, 1.0);
+    if (p.w <= 0.0) return 1.0;
+    p.xyz /= p.w;
+    if (p.z <= 0.0 || p.z >= 1.0) return 1.0;
+    vec4 r = tileRect[tile];
+    float texel = localShadowInfo.x;
+    // taps stay inside the tile (neighbours hold other views)
+    vec2 uv = r.xy + clamp(vec2(p.x * 0.5 + 0.5, 0.5 - 0.5 * p.y), 0.0, 1.0) * r.zw;
+    uv = clamp(uv, r.xy + vec2(texel * 1.5), r.xy + r.zw - vec2(texel * 1.5));
+    float s;
+    if (prm.w > 0.5) {
+        s = 0.0;
+        for (int y = -1; y <= 1; y++)
+            for (int x = -1; x <= 1; x++) s += texture(localShadowTex, vec3(uv + vec2(x, y) * texel, p.z));
+        s *= 1.0 / 9.0;
+    } else {
+        s = texture(localShadowTex, vec3(uv, p.z));
+    }
+    return mix(1.0, s, prm.x);
+}
+
 // lit color (linear) of a surface: base color, world normal facing the viewer, metallic, roughness (Lambert + GGX for
 // every light, the shadow of one, hemisphere ambient, environment reflection). Custom mesh programs (gfx3d.h
 // createMeshShader: everything above `void main` of this file + the app's code) call it too
@@ -169,6 +203,9 @@ vec3 shade(vec3 baseRgb, vec3 N, float metallic, float roughness) {
         if (NdL <= 0.0 || atten <= 0.0) continue;
         if (i == shadowLight) {
             atten *= shadowFactor(N);
+            if (atten <= 0.0) continue;
+        } else if (li.params.z > -0.5 && extra.x > 0.5) {
+            atten *= localShadow(int(li.params.z), li.position.w < 1.5, N, L);
             if (atten <= 0.0) continue;
         }
         vec3 radiance = li.color.rgb * (atten * NdL);
