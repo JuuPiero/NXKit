@@ -2330,7 +2330,7 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
     u.bloomParams[3] = bloom.scatter < 0 ? 0 : bloom.scatter > 1 ? 1 : bloom.scatter;
     for (int i = 0; i < 3; i++) u.bloomTint[i] = bloom.tint[i] * bloom.intensity;
     const bool lut = o.lut && o.lut <= g_tex.size() && g_tex[o.lut - 1].used && o.lutSize > 1;
-    u.grade[0] = lut ? 1.0f : 0.0f;
+    u.grade[0] = o.display ? (lut ? 2.0f : 3.0f) : lut ? 1.0f : 0.0f;
     u.grade[1] = (float)o.lutSize;
     u.grade[2] = o.time;
     u.grade[3] = (float)th;

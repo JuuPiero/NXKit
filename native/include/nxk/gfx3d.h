@@ -127,6 +127,9 @@ struct OutputTransform {
     // texels = the graded linear color sRGB-encoded. Replaces the curve, color filter and saturation
     TextureId lut = 0;
     int lutSize = 32;
+    // the image holds display values (2D scenes): no sRGB encoding anywhere, no curve / color filter / saturation; the
+    // LUT is indexed by x <= 1 ? 24 x / 31 : (31 - 7 / x) / 31 per channel and holds display values
+    bool display = false;
     float chromaticAberration = 0;              // URP intensity (0 = off)
     float distortion[4] = {1, 1, 1, 0};         // URP lens distortion: theta (or 1 / theta), sigma, 1 / scale, intensity x 100 (0 = off)
     float distortionCenter[4] = {0, 0, 1, 1};   // center x 2 - 1 (y up), x / y multipliers

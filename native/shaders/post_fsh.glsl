@@ -45,7 +45,7 @@ layout (std140, binding = 0) uniform Post {
     vec4 fogLightColor;  // w = history valid
     vec4 fogTexel;       // 1 / size, size of the fog image
     vec4 zParams;        // projection [10], [14], 1 = orthographic
-    vec4 grade;          // composite: 1 = grading LUT, LUT size, time (s), target height
+    vec4 grade;          // composite: 1 = grading LUT (2 = on display values, 3 = display values without LUT), LUT size, time (s), target height
     vec4 chroma;         // chromatic aberration intensity
     vec4 distortion;     // URP lens distortion: theta (1 / theta), sigma, 1 / scale, intensity x 100
     vec4 distortionCenter;  // center x 2 - 1 (y up), x / y multipliers
@@ -123,9 +123,11 @@ vec2 lensUv(vec2 uvTop) {
 }
 float logC(float x) { return x > 0.011361 ? 0.244161 * log2(5.555556 * x + 0.047996) * 0.30103 + 0.386036 : 5.301883 * x + 0.092819; }
 vec3 toLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
+// display values (OutputTransform::display): exact grid up to 1, brighter ones (bloom) squeezed into the last quarter
+vec3 displayShaper(vec3 c) { return mix(c * 24.0, 31.0 - 7.0 / max(c, vec3(1e-3)), step(1.0, c)) * (1.0 / 31.0); }
 vec3 lutLookup(vec3 c) {
     float n = grade.y;
-    vec3 uvw = clamp(vec3(logC(c.r), logC(c.g), logC(c.b)), 0.0, 1.0) * (n - 1.0);
+    vec3 uvw = clamp(grade.x > 1.5 ? displayShaper(c) : vec3(logC(c.r), logC(c.g), logC(c.b)), 0.0, 1.0) * (n - 1.0);
     float slice = floor(uvw.z);
     float f = uvw.z - slice;
     vec2 xy = vec2((uvw.x + 0.5 + slice * n) / (n * n), (uvw.y + 0.5) / n);
@@ -135,7 +137,10 @@ vec3 lutLookup(vec3 c) {
 }
 float grainHash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
 vec3 gradedOutput(vec3 c) {
-    c = toLinear(lutLookup(max(c, vec3(0.0))));
+    bool display = grade.x > 1.5;
+    c = max(c, vec3(0.0));
+    if (grade.x < 2.5) c = lutLookup(c);
+    if (!display) c = toLinear(c);
     if (outParams.z > 0.0) {
         vec2 uv = gl_FragCoord.xy * viewportInfo.zw;
         vec2 d = abs(uv - viewportInfo.xy) * outParams.z;
@@ -149,7 +154,8 @@ vec3 gradedOutput(vec3 c) {
         float resp = mix(1.0, 1.0 - clamp(dot(clamp(c, 0.0, 1.0), vec3(0.2126729, 0.7151522, 0.072175)), 0.0, 1.0), grain.y);
         c += c * n * grain.x * resp;
     }
-    return toSrgb(clamp(c, 0.0, 1.0));
+    c = clamp(c, 0.0, 1.0);
+    return display ? c : toSrgb(c);
 }
 
 vec3 tap(vec2 uv) { return texture(srcTex, uv).rgb; }
