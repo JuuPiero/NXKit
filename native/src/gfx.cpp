@@ -229,6 +229,7 @@ struct PassChain {
 struct State3D {
     Blend blend = Blend::None;
     Cull cull = Cull::None;
+    bool mirrored = false;
     bool depthWrite = false, depthTest = false;
     Stencil3D stencil = Stencil3D::Off;
     uint8_t stencilBits = 0;
@@ -1398,17 +1399,18 @@ static void prepareDraw(const Draw3D& d, int pipe) {
     u.probe[2] = !probe1 ? 1.0f : d.probeWeight < 0 ? 0.0f : d.probeWeight > 1 ? 1.0f : d.probeWeight;
     u.probe[3] = 0;
 
-    // mirrored transforms turn the winding around
-    Cull cull = d.cull;
-    if (det < 0 && cull != Cull::None) cull = cull == Cull::Back ? Cull::Front : Cull::Back;
+    // mirrored transforms turn the winding around (the front face changes, not the cull side: gl_FrontFacing stays right)
+    const Cull cull = d.cull;
+    const bool mirrored = det < 0;
     State3D& s = g_s3;
-    if (!s.valid || s.cull != cull) {
+    if (!s.valid || s.cull != cull || s.mirrored != mirrored) {
         DkRasterizerState rs;
         dkRasterizerStateDefaults(&rs);
         rs.cullMode = cull == Cull::Back ? DkFace_Back : cull == Cull::Front ? DkFace_Front : DkFace_None;
-        rs.frontFace = DkFrontFace_CCW;
+        rs.frontFace = mirrored ? DkFrontFace_CW : DkFrontFace_CCW;
         dkCmdBufBindRasterizerState(g_cmd, &rs);
         s.cull = cull;
+        s.mirrored = mirrored;
     }
     const Stencil3D st = g_targetHasStencil && (d.stencilBits || d.stencil == Stencil3D::Off) ? d.stencil : Stencil3D::Off;
     const bool writeMask = d.stencil == Stencil3D::Write;  // no color even without a stencil buffer
@@ -1500,7 +1502,12 @@ MeshShaderId createMeshShader(const void* vsh, uint32_t vshSize, const void* fsh
 }
 
 void drawMesh(MeshId id, const Draw3D& d) {
-    if (!g_in3D || !id || id > g_meshes.size() || !g_meshes[id - 1].mem) return;
+    const IndexRange all = {0, ~0u};
+    drawMeshRanges(id, d, &all, 1);
+}
+
+void drawMeshRanges(MeshId id, const Draw3D& d, const IndexRange* ranges, uint32_t rangeCount) {
+    if (!g_in3D || !ranges || !rangeCount || !id || id > g_meshes.size() || !g_meshes[id - 1].mem) return;
     const Mesh& m = g_meshes[id - 1];
     if (d.lightMap && !m.uv1Offset) {  // no uv1: drawn without the lightmap
         Draw3D dn = d;
@@ -1514,10 +1521,15 @@ void drawMesh(MeshId id, const Draw3D& d) {
     if (m.uv1Offset) dkCmdBufBindVtxBuffer(g_cmd, 1, base + m.uv1Offset, m.vertexCount * 8);
     else dkCmdBufBindVtxBuffer(g_cmd, 1, base, m.vertexBytes);
     dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, base + m.indexOffset);
-    dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, m.indexCount, 1, 0, 0, 0);
-    g_stats.drawCalls++;
-    g_stats.vertices += m.vertexCount;
-    g_stats.indices += m.indexCount;
+    for (uint32_t i = 0; i < rangeCount; i++) {
+        const uint32_t first = ranges[i].first < m.indexCount ? ranges[i].first : m.indexCount;
+        const uint32_t count = ranges[i].count < m.indexCount - first ? ranges[i].count : m.indexCount - first;
+        if (!count) continue;
+        dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, count, 1, first, 0, 0);
+        g_stats.drawCalls++;
+        g_stats.indices += count;
+        g_stats.vertices += count == m.indexCount ? m.vertexCount : count;
+    }
 }
 
 InstancesId uploadInstances(const float* matrices, const float* colors, uint32_t count) {
@@ -1761,7 +1773,12 @@ void drawShadowCasterInstanced(MeshId id, uint32_t instances, Cull cull) {
 }
 
 void drawShadowCaster(MeshId id, const float model[16], Cull cull) {
-    if (!g_inShadow || !id || id > g_meshes.size() || !g_meshes[id - 1].mem) return;
+    const IndexRange all = {0, ~0u};
+    drawShadowCasterRanges(id, model, &all, 1, cull);
+}
+
+void drawShadowCasterRanges(MeshId id, const float model[16], const IndexRange* ranges, uint32_t rangeCount, Cull cull) {
+    if (!g_inShadow || !ranges || !rangeCount || !id || id > g_meshes.size() || !g_meshes[id - 1].mem) return;
     const Mesh& m = g_meshes[id - 1];
     bindShadowShaders(false);
     const float* M = model;
@@ -1772,8 +1789,13 @@ void drawShadowCaster(MeshId id, const float model[16], Cull cull) {
     DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem);
     dkCmdBufBindVtxBuffer(g_cmd, 0, base + (m.dynamic ? (DkGpuAddr)g_ring * m.vertexBytes : 0), m.vertexBytes);
     dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, base + m.indexOffset);
-    dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, m.indexCount, 1, 0, 0, 0);
-    g_stats.drawCalls++;
+    for (uint32_t i = 0; i < rangeCount; i++) {
+        const uint32_t first = ranges[i].first < m.indexCount ? ranges[i].first : m.indexCount;
+        const uint32_t count = ranges[i].count < m.indexCount - first ? ranges[i].count : m.indexCount - first;
+        if (!count) continue;
+        dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, count, 1, first, 0, 0);
+        g_stats.drawCalls++;
+    }
 }
 
 void endShadowPass() {

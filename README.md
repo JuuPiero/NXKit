@@ -42,7 +42,9 @@ native/include/nxk/   header C++
                rgb² × a × 16, thay ánh sáng môi trường khuếch tán; chỉ chương trình có sẵn, mesh không có uv1 bỏ qua);
                reflection probe (createProbeMap: atlas RGBA16F = panorama + 4 mức mờ theo độ nhám + mức irradiance;
                app vẽ 6 mặt bằng probeFaceView rồi probeStoreFace, cuối cùng probeFilter; View3D::probes, Draw3D::probe /
-               probe2 / probeWeight: box projection, trộn hai probe hoặc probe với sky)
+               probe2 / probeWeight: box projection, trộn hai probe hoặc probe với sky);
+               vẽ từng phần mesh (IndexRange: drawMeshRanges / drawShadowCasterRanges vẽ nhiều đoạn index với một lần
+               đặt vật liệu — static batching); ma trận lật gương (định thức âm) tự đảo mặt trước
   input.h      nút / cần analog / cảm ứng, input kịch bản (addReplay)
   audio.h      xuất âm thanh: audout 48 kHz stereo s16, luồng riêng gọi hàm trộn của app cho từng buffer
   net.h        mạng (socket BSD của libnx): TCP / UDP không chặn, WebSocket (client + server), HTTP/1.1 client

@@ -233,6 +233,11 @@ struct ShadowPass3D {
 };
 void beginShadowPass(TextureId map, const float viewProjection[16], const ShadowPass3D& pass);
 void drawShadowCaster(MeshId mesh, const float model[16], Cull cull = Cull::Back);
+// parts of a mesh's index buffer (static batches: many objects in one world-space mesh, the visible ones drawn)
+struct IndexRange {
+    uint32_t first, count;
+};
+void drawShadowCasterRanges(MeshId mesh, const float model[16], const IndexRange* ranges, uint32_t rangeCount, Cull cull = Cull::Back);
 // every instance of an uploadInstances id (instancing below)
 void drawShadowCasterInstanced(MeshId mesh, uint32_t instances, Cull cull = Cull::Back);
 void endShadowPass();
@@ -374,6 +379,8 @@ uint32_t grassCount(GrassId grass);
 
 void begin3D(const View3D& view);
 void drawMesh(MeshId mesh, const Draw3D& draw);
+// only these index ranges of the mesh: one state setup, one draw per range (give neighbours merged)
+void drawMeshRanges(MeshId mesh, const Draw3D& draw, const IndexRange* ranges, uint32_t rangeCount);
 // every blade of `grass` as `blade` (a Vertex3D mesh: x / z in [-0.5, 0.5], y in [0, 1]) with `draw`'s material
 // (model = the terrain's matrix; texture + alphaCutoff for the cutout). Lit without the back-face flip, specular
 // mostly removed (Pia's grass)
