@@ -160,7 +160,7 @@ struct Mesh {
 std::vector<Mesh> g_meshes;  // index = id - 1
 size_t g_meshBytes = 0;
 constexpr uint32_t kFrameUboSize = 4096;  // mesh_fsh.glsl Frame (3184 bytes)
-constexpr uint32_t kDrawUboSize = 256;    // Draw (176 bytes)
+constexpr uint32_t kDrawUboSize = 256;    // Draw (208 bytes)
 constexpr uint32_t kShadowUboSize = 256;  // shadow_vsh.glsl Shadow (128 bytes)
 constexpr uint32_t kPostUboSize = 512;    // post_fsh.glsl Post (464 bytes)
 DkMemBlock g_ubo3dMem = nullptr;          // Frame, Draw, Shadow, Post
@@ -999,6 +999,8 @@ struct DrawUbo {
     float model[16];
     float normal[12];
     float color[4], emission[4], surface[4], uvTransform[4], extra[4];
+    float maps[4];   // normal scale, normal map bound, metallic map (0 none, 1 glTF, 2 Unity), emission map bound
+    float maps2[4];  // occlusion strength, occlusion channel (0 R, 1 G), occlusion map bound
 };
 struct PostUbo {
     float texel[4], bloomParams[4], bloomTint[4];
@@ -1287,6 +1289,14 @@ static void prepareDraw(const Draw3D& d, int pipe) {
     memcpy(u.uvTransform, d.uvTransform, sizeof u.uvTransform);
     u.extra[0] = d.receiveShadows ? 1.0f : 0.0f;
     u.extra[1] = u.extra[2] = u.extra[3] = 0;
+    u.maps[0] = d.normalScale;
+    u.maps[1] = d.normalMap ? 1.0f : 0.0f;
+    u.maps[2] = d.metallicMap ? (d.metallicLayout ? 2.0f : 1.0f) : 0.0f;
+    u.maps[3] = d.emissionMap ? 1.0f : 0.0f;
+    u.maps2[0] = d.occlusionStrength;
+    u.maps2[1] = d.occlusionChannel ? 1.0f : 0.0f;
+    u.maps2[2] = d.occlusionMap ? 1.0f : 0.0f;
+    u.maps2[3] = 0;
 
     // mirrored transforms turn the winding around
     Cull cull = d.cull;
@@ -1334,6 +1344,13 @@ static void prepareDraw(const Draw3D& d, int pipe) {
         s.tex = d.texture;
     }
     const MeshShaderId program = !pipe && d.shader && d.shader <= g_meshShaders.size() ? d.shader : 0;
+    // the built-in program's material maps: slots 4..7 (the app programs' slots; they bind their own per draw)
+    if (!program && (d.normalMap || d.metallicMap || d.occlusionMap || d.emissionMap)) {
+        if (d.normalMap) bindTex3D(4, d.normalMap);
+        if (d.metallicMap) bindTex3D(5, d.metallicMap);
+        if (d.occlusionMap) bindTex3D(6, d.occlusionMap);
+        if (d.emissionMap) bindTex3D(7, d.emissionMap);
+    }
     if (s.pipe != pipe || s.program != program) {
         bindMeshShaders(pipe, program);
         s.pipe = pipe;

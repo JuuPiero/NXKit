@@ -152,6 +152,16 @@ struct Draw3D {
     float alphaCutoff = 0;       // texels below are discarded (0 = off)
     TextureId texture = 0;       // sRGB texels, straight alpha (0 = white)
     float uvTransform[4] = {1, 1, 0, 0};  // uv * xy + zw
+    // material maps of the built-in program (app programs ignore them), read at the same uv as `texture`. Normal maps
+    // use a tangent frame from screen-space derivatives (three.js without a tangent attribute): no vertex tangents
+    TextureId normalMap = 0;       // tangent-space normal, linear texels, green = up in the image
+    float normalScale = 1;
+    TextureId metallicMap = 0;     // linear texels, multiplying metallic / roughness:
+    uint8_t metallicLayout = 0;    // 0 = glTF (G roughness, B metallic), 1 = Unity (R metallic, A smoothness)
+    uint8_t occlusionChannel = 0;  // occlusionMap channel: 0 = R (glTF), 1 = G (Unity)
+    TextureId occlusionMap = 0;    // ambient occlusion of the indirect light (ambient + environment)
+    float occlusionStrength = 1;
+    TextureId emissionMap = 0;     // sRGB texels multiplying `emission`
     Blend blend = Blend::None;   // None = opaque; Normal / Add / Multiply...: color x alpha blended
     Cull cull = Cull::Back;
     bool depthWrite = true;

@@ -57,6 +57,8 @@ layout (std140, binding = 1) uniform Draw {
     vec4 surface;
     vec4 uvTransform;
     vec4 extra;         // x = receives shadows
+    vec4 maps;          // normal scale, normal map, metallic map (1 glTF, 2 Unity), emission map
+    vec4 maps2;         // occlusion strength, occlusion channel (1 = G), occlusion map
 };
 
 const float PI = 3.14159265;
@@ -197,10 +199,9 @@ float localShadow(int tile, bool point, vec3 N, vec3 L) {
     return mix(1.0, s, prm.x);
 }
 
-// lit color (linear) of a surface: base color, world normal facing the viewer, metallic, roughness (Lambert + GGX for
-// every light, the shadow of one, hemisphere ambient, environment reflection). Custom mesh programs (gfx3d.h
-// createMeshShader: everything above `void main` of this file + the app's code) call it too
-vec3 shade(vec3 baseRgb, vec3 N, float metallic, float roughness) {
+// lit color (linear) of a surface: base color, world normal facing the viewer, metallic, roughness, ambient occlusion
+// of the indirect light (Lambert + GGX for every light, the shadow of one, hemisphere ambient, environment reflection)
+vec3 shadeAO(vec3 baseRgb, vec3 N, float metallic, float roughness, float ao) {
     vec3 V = cameraPos.w > 0.5 ? -cameraDir.xyz : normalize(cameraPos.xyz - vWorld);
     float rough = clamp(roughness, 0.04, 1.0);
     float a = rough * rough;
@@ -247,8 +248,11 @@ vec3 shade(vec3 baseRgb, vec3 N, float metallic, float roughness) {
     vec3 R = reflect(-V, N);
     vec3 ambient = hemisphere(N) * diffuse / PI;
     vec3 spec = environment(R, rough) * envBRDF(f0, rough, NdV);
-    return direct + ambient + spec;
+    return direct + (ambient + spec) * ao;
 }
+// the same without occlusion. Custom mesh programs (gfx3d.h createMeshShader: everything above the built-in material
+// section of this file + the app's code) call it too
+vec3 shade(vec3 baseRgb, vec3 N, float metallic, float roughness) { return shadeAO(baseRgb, N, metallic, roughness, 1.0); }
 
 // fog + the output transform: the premultiplied target color
 vec4 finish(vec3 c, float alpha) {
@@ -257,6 +261,26 @@ vec4 finish(vec3 c, float alpha) {
         c = mix(c, fogColor.rgb, smoothstep(fogParams.x, fogParams.y, depth));
     }
     return vec4(outputTransform(c) * alpha, alpha);
+}
+
+// ---- built-in material (app programs are composed from the text above this line: they use slots 4.. themselves)
+layout (binding = 4) uniform sampler2D normalMap;
+layout (binding = 5) uniform sampler2D metallicMap;
+layout (binding = 6) uniform sampler2D occlusionMap;
+layout (binding = 7) uniform sampler2D emissionMap;
+
+// tangent-space normal -> world, frame from screen derivatives (three.js getTangentFrame; face = -1 on back faces). uvs
+// run top-down (v 0 = the first texture row), so the bitangent points down the image and a normal map's green up
+vec3 perturbNormal(vec3 N, vec3 mapN, float face) {
+    vec3 q0 = dFdx(vWorld), q1 = dFdy(vWorld);
+    vec2 st0 = dFdx(vUv), st1 = dFdy(vUv);
+    vec3 q1perp = cross(q1, N), q0perp = cross(N, q0);
+    vec3 T = q1perp * st0.x + q0perp * st1.x;
+    vec3 B = q1perp * st0.y + q0perp * st1.y;
+    float det = max(dot(T, T), dot(B, B));
+    float s = det == 0.0 ? 0.0 : face * inversesqrt(det);
+    mapN.xy *= maps.x;
+    return normalize(T * (mapN.x * s) - B * (mapN.y * s) + N * mapN.z);
 }
 
 void main() {
@@ -271,9 +295,23 @@ void main() {
         c = base.rgb;
     } else {
         vec3 N = normalize(vNormal);
-        if (!gl_FrontFacing) N = -N;
-        c = shade(base.rgb, N, surface.x, surface.y);
+        float face = gl_FrontFacing ? 1.0 : -1.0;
+        N *= face;
+        if (maps.y > 0.5) N = perturbNormal(N, texture(normalMap, vUv).xyz * 2.0 - 1.0, face);
+        float metallic = surface.x, rough = surface.y, ao = 1.0;
+        if (maps.z > 0.5) {
+            vec4 m = texture(metallicMap, vUv);
+            if (maps.z < 1.5) { metallic *= m.b; rough *= m.g; }
+            else { metallic *= m.r; rough = 1.0 - (1.0 - rough) * m.a; }
+        }
+        if (maps2.z > 0.5) {
+            vec4 o = texture(occlusionMap, vUv);
+            ao = mix(1.0, maps2.y > 0.5 ? o.g : o.r, maps2.x);
+        }
+        c = shadeAO(base.rgb, N, metallic, rough, ao);
     }
-    c += emission.rgb;
+    vec3 e = emission.rgb;
+    if (maps.w > 0.5) e *= toLinear(texture(emissionMap, vUv).rgb);
+    c += e;
     outColor = finish(c, base.a);
 }
