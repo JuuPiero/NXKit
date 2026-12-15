@@ -162,7 +162,7 @@ size_t g_meshBytes = 0;
 constexpr uint32_t kFrameUboSize = 4096;  // mesh_fsh.glsl Frame (3184 bytes)
 constexpr uint32_t kDrawUboSize = 256;    // Draw (208 bytes)
 constexpr uint32_t kShadowUboSize = 256;  // shadow_vsh.glsl Shadow (128 bytes)
-constexpr uint32_t kPostUboSize = 768;    // post_fsh.glsl Post (544 bytes)
+constexpr uint32_t kPostUboSize = 768;    // post_fsh.glsl Post (720 bytes)
 DkMemBlock g_ubo3dMem = nullptr;          // Frame, Draw, Shadow, Post
 // app mesh programs (createMeshShader): their block (binding 2 of both stages, pushed per draw)
 struct MeshShader {
@@ -204,6 +204,14 @@ struct FogChain {
     uint32_t frame = 0;
     float prevViewProj[16];
 } g_fog;
+// postProcess passes (PostPasses3D): full-resolution ping-pong copies of the image, half-resolution depth of field,
+// the AO image; the camera's previous view-projection (motion blur)
+struct PassChain {
+    TextureId full[2] = {}, half[2] = {}, ao = 0;
+    int w = 0, h = 0, aoW = 0, aoH = 0;
+    bool motionValid = false;
+    float prevViewProj[16];
+} g_passes;
 struct State3D {
     Blend blend = Blend::None;
     Cull cull = Cull::None;
@@ -1022,6 +1030,14 @@ struct PostUbo {
     float distortion[4];      // URP _Distortion
     float distortionCenter[4];
     float grain[4];           // intensity, response, cell size
+    float viewProj[16];       // world -> clip (SSAO)
+    float ssao[4];            // intensity, radius, samples, falloff distance
+    float ssaoTexel[4];       // 1 / depth size, AO image size
+    float dof[4];             // Gaussian: start, end, max radius | Bokeh: focus distance, max CoC, max radius, 1 / aspect
+    float dofDir[4];          // Gaussian blur step (uv), high quality
+    float bokeh[4];           // blades, rotation (rad), curvature
+    float motion[4];          // intensity, clamp, samples
+    float panini[4];          // view extents, distance, crop scale
 };
 static_assert(sizeof(PostUbo) <= kPostUboSize, "Post UBO");
 static_assert(sizeof(DrawUbo) <= kDrawUboSize, "Draw UBO");
@@ -1669,6 +1685,38 @@ void postPass(TextureId target, int w, int h, TextureId src, TextureId second, P
     g_stats.drawCalls++;
 }
 
+// a texture view of the HDR image's depth (Z24S8 sampled as depth), shared by the fog and the passes (g_fog.depth)
+TextureId hdrDepthView(TextureId hdr, int w, int h) {
+    FogChain& F = g_fog;
+    if (F.depth && F.depthOf == hdr && g_tex[F.depth - 1].w == w && g_tex[F.depth - 1].h == h) return F.depth;
+    if (F.depth) g_tex[F.depth - 1] = Tex(), F.depth = F.depthOf = 0;  // the view of another image (owns no memory)
+    if (!g_tex[hdr - 1].dsMem) return 0;
+    TextureId a = allocId();
+    if (!a) return 0;
+    Tex& t = g_tex[a - 1];
+    t = Tex();
+    t.used = t.alias = t.depth = true;
+    t.image = g_tex[hdr - 1].ds;
+    t.w = w, t.h = h;
+    t.filter = Filter::Nearest;
+    F.depth = a, F.depthOf = hdr;
+    markDescriptor(a);
+    return a;
+}
+
+// the fog blend: destination x source alpha + source color (fog: transmittance + in-scattered light; SSAO: 0 + ao)
+void bindTransmittanceBlend() {
+    DkBlendState bs;
+    dkBlendStateDefaults(&bs);
+    dkBlendStateSetOps(&bs, DkBlendOp_Add, DkBlendOp_Add);
+    dkBlendStateSetFactors(&bs, DkBlendFactor_One, DkBlendFactor_SrcAlpha, DkBlendFactor_Zero, DkBlendFactor_One);
+    DkColorState cs;
+    dkColorStateDefaults(&cs);
+    dkColorStateSetBlendEnable(&cs, 0, true);
+    dkCmdBufBindColorState(g_cmd, &cs);
+    dkCmdBufBindBlendState(g_cmd, 0, &bs);
+}
+
 // volumetric fog (postProcess): march (half resolution) -> temporal -> blended into the HDR image (depth-aware upsample)
 void volumetricFog(TextureId hdr, int srcW, int srcH, const View3D& v, const VolumetricFog3D& f, PostUbo& u) {
     FogChain& F = g_fog;
@@ -1682,19 +1730,9 @@ void volumetricFog(TextureId hdr, int srcW, int srcH, const View3D& v, const Vol
         F.w = fw, F.h = fh, F.valid = false;
     }
     if (!F.march || !F.hist[0] || !F.hist[1]) return;
-    if (F.depthOf != hdr || !F.depth) {
-        // a texture view of the HDR image's depth (Z24S8 sampled as depth)
-        TextureId a = allocId();
-        if (!a) return;
-        Tex& t = g_tex[a - 1];
-        t = Tex();
-        t.used = t.alias = t.depth = true;
-        t.image = g_tex[hdr - 1].ds;
-        t.w = srcW, t.h = srcH;
-        t.filter = Filter::Nearest;
-        F.depth = a, F.depthOf = hdr, F.valid = false;
-        markDescriptor(a);
-    }
+    const TextureId before = F.depth;
+    if (!hdrDepthView(hdr, srcW, srcH)) return;
+    if (F.depth != before) F.valid = false;
     float vp[16];
     mul4(v.projection, v.view, vp);
     if (!invert4(vp, u.invViewProj)) return;
@@ -1727,19 +1765,80 @@ void volumetricFog(TextureId hdr, int srcW, int srcH, const View3D& v, const Vol
     F.valid = true;
     memcpy(F.prevViewProj, vp, sizeof vp);
     // into the HDR image: color x transmittance + in-scattered light (src One, dst SrcAlpha), its depth only sampled
-    DkBlendState bs;
-    dkBlendStateDefaults(&bs);
-    dkBlendStateSetOps(&bs, DkBlendOp_Add, DkBlendOp_Add);
-    dkBlendStateSetFactors(&bs, DkBlendFactor_One, DkBlendFactor_SrcAlpha, DkBlendFactor_Zero, DkBlendFactor_One);
-    DkColorState cs;
-    dkColorStateDefaults(&cs);
-    dkColorStateSetBlendEnable(&cs, 0, true);
-    dkCmdBufBindColorState(g_cmd, &cs);
-    dkCmdBufBindBlendState(g_cmd, 0, &bs);
+    bindTransmittanceBlend();
     postPass(hdr, srcW, srcH, next, 0, u, 10, false);
     bindBlend(Blend::None, 0xF);
 }
 
+// the view's matrices and depth for the passes (u.invViewProj, viewProj, zParams; depth view in slot 4)
+bool bindViewDepth(TextureId hdr, int srcW, int srcH, const View3D& v, PostUbo& u) {
+    const TextureId dv = hdrDepthView(hdr, srcW, srcH);
+    if (!dv) return false;
+    mul4(v.projection, v.view, u.viewProj);
+    if (!invert4(u.viewProj, u.invViewProj)) return false;
+    const bool ortho = v.projection[15] > 0.5f;
+    u.zParams[0] = v.projection[10], u.zParams[1] = v.projection[14], u.zParams[2] = ortho ? 1.0f : 0.0f;
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 4, dkMakeTextureHandle(dv, samplerIndex(Filter::Nearest, Wrap::Clamp)));
+    return true;
+}
+
+void ensurePassImages(int w, int h, bool half) {
+    PassChain& P = g_passes;
+    if (P.w != w || P.h != h) {
+        for (TextureId* t : {&P.full[0], &P.full[1], &P.half[0], &P.half[1]})
+            if (*t) destroyTexture(*t), *t = 0;
+        P.w = w, P.h = h;
+    }
+    for (TextureId& t : P.full)
+        if (!t) t = makeRenderTexture(w, h, Filter::Linear, Format::RGBA16F, false);
+    if (half)
+        for (TextureId& t : P.half)
+            if (!t) t = makeRenderTexture(w / 2 > 0 ? w / 2 : 1, h / 2 > 0 ? h / 2 : 1, Filter::Linear, Format::RGBA16F, false);
+}
+
+// screen space ambient occlusion (URP's SSAO feature): AO image, then multiplied into the HDR image (3 x 3 blur)
+void ambientOcclusion(TextureId hdr, int srcW, int srcH, const Ssao3D& s, PostUbo& u) {
+    PassChain& P = g_passes;
+    const int aw = s.downsample ? (srcW / 2 > 0 ? srcW / 2 : 1) : srcW, ah = s.downsample ? (srcH / 2 > 0 ? srcH / 2 : 1) : srcH;
+    if (P.ao && (P.aoW != aw || P.aoH != ah)) destroyTexture(P.ao), P.ao = 0;
+    if (!P.ao) P.ao = makeRenderTexture(aw, ah, Filter::Linear, Format::RGBA8, false), P.aoW = aw, P.aoH = ah;
+    if (!P.ao) return;
+    u.ssao[0] = s.intensity;
+    u.ssao[1] = s.radius > 1e-4f ? s.radius : 1e-4f;
+    u.ssao[2] = (float)(s.samples < 1 ? 1 : s.samples > 16 ? 16 : s.samples);
+    u.ssao[3] = s.falloffDistance > 1e-3f ? s.falloffDistance : 1e-3f;
+    u.ssaoTexel[0] = 1.0f / (float)srcW, u.ssaoTexel[1] = 1.0f / (float)srcH, u.ssaoTexel[2] = (float)aw, u.ssaoTexel[3] = (float)ah;
+    postPass(P.ao, aw, ah, hdr, 0, u, 11);
+    bindTransmittanceBlend();
+    postPass(hdr, srcW, srcH, P.ao, 0, u, 12, false);
+    bindBlend(Blend::None, 0xF);
+}
+
+// depth of field (Gaussian / Bokeh like com.pia.urp's): half-resolution blur of `src`, composited into `dst`
+void depthOfField(TextureId src, TextureId dst, int w, int h, const DepthOfField3D& d, PostUbo& u) {
+    PassChain& P = g_passes;
+    const int hw = w / 2 > 0 ? w / 2 : 1, hh = h / 2 > 0 ? h / 2 : 1;
+    if (d.mode == 1) {
+        u.dof[0] = d.gaussianStart, u.dof[1] = d.gaussianEnd, u.dof[2] = d.gaussianMaxRadius, u.dof[3] = 0;
+        postPass(P.half[0], hw, hh, src, 0, u, 13);
+        const float r = d.gaussianMaxRadius * (hh / 540.0f > 1 ? hh / 540.0f : 1) * 1.5f;
+        u.dofDir[0] = r / (float)hw, u.dofDir[1] = 0, u.dofDir[2] = d.highQualitySampling ? 1.0f : 0.0f;
+        postPass(P.half[1], hw, hh, P.half[0], 0, u, 14);
+        u.dofDir[0] = 0, u.dofDir[1] = r / (float)hh;
+        postPass(P.half[0], hw, hh, P.half[1], 0, u, 14);
+        postPass(dst, w, h, src, P.half[0], u, 15);
+    } else {
+        // thin lens: CoC of an object at infinity on a 24 mm sensor (radius, fraction of the height)
+        const float f = d.focalLength, focusMm = d.focusDistance * 1000;
+        const float Pm = focusMm > f + 1 ? focusMm : f + 1;
+        u.dof[0] = d.focusDistance, u.dof[1] = f * f / ((d.aperture > 0.1f ? d.aperture : 0.1f) * (Pm - f)) / 24 / 2;
+        u.dof[2] = 0.02f, u.dof[3] = (float)h / (float)w;
+        u.bokeh[0] = (float)(d.bladeCount < 3 ? 3 : d.bladeCount), u.bokeh[1] = d.bladeRotation * 0.017453293f, u.bokeh[2] = d.bladeCurvature;
+        postPass(P.half[0], hw, hh, src, 0, u, 16);
+        postPass(P.half[1], hw, hh, P.half[0], 0, u, 17);
+        postPass(dst, w, h, src, P.half[1], u, 18);
+    }
+}
 void ensureBloomChain(int w, int h) {
     if (g_bloom.w == w && g_bloom.h == h && g_bloom.levels) return;
     for (int i = 0; i < g_bloom.levels; i++) {
@@ -1762,7 +1861,7 @@ void ensureBloomChain(int w, int h) {
 }  // namespace
 
 void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, bool fxaa, const Exposure3D* ex, const View3D* view,
-                 const VolumetricFog3D* fog) {
+                 const VolumetricFog3D* fog, const PostPasses3D* passes) {
     if (!g_inFrame || !hdr || hdr > g_tex.size() || !g_tex[hdr - 1].used) return;
     if (g_in3D) end3D();
     if (g_inShadow) return;
@@ -1823,7 +1922,50 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
 
     // (no Tex reference: creating textures below may grow g_tex)
     const int srcW = g_tex[hdr - 1].w, srcH = g_tex[hdr - 1].h;
-    if (fog && fog->enabled && view && g_tex[hdr - 1].dsMem) volumetricFog(hdr, srcW, srcH, *view, *fog, u);
+    // passes reading the depth: AO into the image (before the fog), then full-resolution copies (`cur`)
+    TextureId cur = hdr;
+    const bool hasDepth = view && g_tex[hdr - 1].dsMem;
+    const PostPasses3D* pp = passes && hasDepth ? passes : nullptr;
+    const bool dof = pp && (pp->depthOfField.mode == 1 || pp->depthOfField.mode == 2);
+    const bool motion = pp && pp->motionBlur.intensity > 0;
+    const bool panini = pp && pp->panini.distance > 0 && view->projection[15] < 0.5f;
+    if (!motion) g_passes.motionValid = false;
+    if (pp && (pp->ssao.enabled || dof || motion) && !bindViewDepth(hdr, srcW, srcH, *view, u)) pp = nullptr;
+    if (pp && pp->ssao.enabled) ambientOcclusion(hdr, srcW, srcH, pp->ssao, u);
+    if (fog && fog->enabled && hasDepth) volumetricFog(hdr, srcW, srcH, *view, *fog, u);
+    if (pp && (dof || motion || panini)) {
+        if (fog && fog->enabled) bindViewDepth(hdr, srcW, srcH, *view, u);  // the fog left its own matrices
+        ensurePassImages(srcW, srcH, dof);
+        PassChain& P = g_passes;
+        int next = 0;
+        auto out = [&]() { return P.full[next]; };
+        if (dof && P.full[0] && P.half[0] && P.half[1]) {
+            depthOfField(cur, out(), srcW, srcH, pp->depthOfField, u);
+            cur = out(), next ^= 1;
+        }
+        if (motion && P.full[0]) {
+            const MotionBlur3D& m = pp->motionBlur;
+            if (!P.motionValid || m.reset) memcpy(P.prevViewProj, u.viewProj, sizeof P.prevViewProj);
+            memcpy(u.prevViewProj, P.prevViewProj, sizeof u.prevViewProj);
+            u.motion[0] = m.intensity, u.motion[1] = m.clamp, u.motion[2] = (float)(m.samples < 1 ? 1 : m.samples > 12 ? 12 : m.samples);
+            postPass(out(), srcW, srcH, cur, 0, u, 19);
+            cur = out(), next ^= 1;
+            memcpy(P.prevViewProj, u.viewProj, sizeof P.prevViewProj);
+            P.motionValid = true;
+        }
+        if (panini && P.full[0]) {
+            // URP's Panini parameters: view extents, distance, crop-to-fit scale
+            const float extY = 1.0f / view->projection[5], extX = 1.0f / view->projection[0];
+            const float d = pp->panini.distance, viewDist = 1 + d;
+            const float cylDistMinusD = 1.0f / sqrtf(extX * extX + 1), cylDist = cylDistMinusD + d;
+            const float cropX = extX * cylDistMinusD * (viewDist / cylDist), cropY = extY * cylDistMinusD * (viewDist / cylDist);
+            float scaleF = cropX / extX < cropY / extY ? cropX / extX : cropY / extY;
+            scaleF = scaleF < 0 ? 0 : scaleF > 1 ? 1 : scaleF;
+            u.panini[0] = extX, u.panini[1] = extY, u.panini[2] = d, u.panini[3] = 1 + (scaleF - 1) * pp->panini.cropToFit;
+            postPass(out(), srcW, srcH, cur, 0, u, 20);
+            cur = out(), next ^= 1;
+        }
+    }
     if (ex && ex->enabled) {
         ExposureChain& E = g_exposure;
         static const int kSizes[4] = {64, 16, 4, 1};
@@ -1835,7 +1977,7 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
         bindTex3D(3, g_white);
         u.exposureParams[0] = ex->centerWeighted ? 1.0f : 0.0f;
         u.exposureParams[1] = srcH > 0 ? (float)srcW / (float)srcH : 1.0f;
-        postPass(E.lum[0], 64, 64, hdr, 0, u, 5);
+        postPass(E.lum[0], 64, 64, cur, 0, u, 5);
         for (int i = 1; i < 4; i++) postPass(E.lum[i], kSizes[i], kSizes[i], E.lum[i - 1], 0, u, 6);
         const float lo = ex->limitMin < ex->limitMax ? ex->limitMin : ex->limitMax;
         const float hi = ex->limitMin < ex->limitMax ? ex->limitMax : ex->limitMin;
@@ -1865,7 +2007,7 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
         auto size = [&](int i, int& w, int& hh) { w = g_tex[B.down[i] - 1].w, hh = g_tex[B.down[i] - 1].h; };
         int w, hh;
         size(0, w, hh);
-        postPass(B.down[0], w, hh, hdr, 0, u, 0);
+        postPass(B.down[0], w, hh, cur, 0, u, 0);
         for (int i = 1; i < B.levels; i++) {
             size(i, w, hh);
             postPass(B.down[i], w, hh, B.down[i - 1], 0, u, 1);
@@ -1884,10 +2026,10 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
         if (!g_fxaaRT) g_fxaaRT = makeRenderTexture(tw, th, Filter::Linear, Format::RGBA8, false);
     }
     if (fxaa && g_fxaaRT) {
-        postPass(g_fxaaRT, tw, th, hdr, bloomTex, u, 3);
+        postPass(g_fxaaRT, tw, th, cur, bloomTex, u, 3);
         postPass(target, tw, th, g_fxaaRT, 0, u, 4);
     } else {
-        postPass(target, tw, th, hdr, bloomTex, u, 3);
+        postPass(target, tw, th, cur, bloomTex, u, 3);
     }
 
     // back to the caller's target in 2D state

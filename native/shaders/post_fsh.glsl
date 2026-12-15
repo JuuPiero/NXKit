@@ -6,7 +6,9 @@
 // then the output transform like mesh_fsh or the grading LUT + vignette + film grain), 4 = FXAA (an LDR image into the target); automatic exposure:
 // 5 = log luminance (64 x 64, center weighted), 6 = 4 x 4 average, 7 = adaptation (1 x 1, secondTex = last frame's);
 // volumetric fog: 8 = march (half resolution), 9 = temporal (secondTex = history), 10 = composite (blended into the HDR
-// image: rgb = in-scattered light, a = transmittance).
+// image: rgb = in-scattered light, a = transmittance); passes reading the depth (PostPasses3D): 11 = SSAO, 12 = AO
+// multiplied into the image, 13-15 = Gaussian depth of field (prefilter, blur, composite), 16-18 = Bokeh, 19 = camera
+// motion blur, 20 = Panini projection.
 
 layout (location = 0) in vec2 vUv;
 layout (location = 0) out vec4 outColor;
@@ -46,6 +48,14 @@ layout (std140, binding = 0) uniform Post {
     vec4 distortion;     // URP lens distortion: theta (1 / theta), sigma, 1 / scale, intensity x 100
     vec4 distortionCenter;  // center x 2 - 1 (y up), x / y multipliers
     vec4 grain;          // film grain: intensity, response, cell size (px)
+    mat4 viewProj;       // passes: world -> clip
+    vec4 ssao;           // intensity, radius, samples, falloff distance
+    vec4 ssaoTexel;      // 1 / depth size, AO image size
+    vec4 dof;            // Gaussian: start, end, max radius | Bokeh: focus distance, max CoC, max radius, 1 / aspect
+    vec4 dofDir;         // Gaussian blur step (uv), high quality
+    vec4 bokeh;          // blades, rotation, curvature
+    vec4 motion;         // intensity, clamp, samples
+    vec4 panini;         // view extents, distance, crop scale
 };
 
 // clip y up = texture row 0 (render targets): uv (0, 0) = top left
@@ -134,6 +144,142 @@ vec3 gradedOutput(vec3 c) {
 }
 
 vec3 tap(vec2 uv) { return texture(srcTex, uv).rgb; }
+
+// ---- passes reading the depth (PostPasses3D; com.pia.urp's shaders on y-down uvs and [0, 1] clip depth)
+float rawDepth(vec2 uv) { return texture(depthTex, uv).r; }
+vec2 uvOfClip(vec4 c) { return vec2(c.x / c.w * 0.5 + 0.5, 0.5 - 0.5 * c.y / c.w); }
+float ssaoHash(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+vec3 neighbourAt(vec2 uv) { return worldAt(uv, rawDepth(uv)); }
+float ambientVisibility(vec2 uv) {
+    float d = rawDepth(uv);
+    if (d >= 0.999999) return 1.0;
+    vec3 P = worldAt(uv, d);
+    // normal from the closer neighbour on each axis (no seams at depth edges)
+    vec2 t = ssaoTexel.xy;
+    vec3 px = neighbourAt(uv + vec2(t.x, 0.0)) - P, nx = P - neighbourAt(uv - vec2(t.x, 0.0));
+    vec3 py = neighbourAt(uv + vec2(0.0, t.y)) - P, ny = P - neighbourAt(uv - vec2(0.0, t.y));
+    vec3 dx = dot(px, px) < dot(nx, nx) ? px : nx;
+    vec3 dy = dot(py, py) < dot(ny, ny) ? py : ny;
+    vec3 N = normalize(cross(dx, dy));
+    if (dot(N, worldAt(uv, 0.0) - P) < 0.0) N = -N;
+    vec3 up = abs(N.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = normalize(cross(up, N));
+    vec3 B = cross(N, T);
+    float rnd = ssaoHash(uv * ssaoTexel.zw) * 6.2831853;
+    float eye0 = eyeDepth(d);
+    float occ = 0.0;
+    float n = ssao.z;
+    for (int i = 0; i < 16; i++) {
+        float fi = float(i);
+        if (fi >= n) break;
+        float r = (fi + 0.5) / n;
+        float a = rnd + fi * 2.3999632;
+        vec3 dir = (T * cos(a) + B * sin(a)) * sqrt(r) + N * sqrt(1.0 - r);
+        vec3 S = P + dir * ssao.y * mix(0.1, 1.0, r * r);
+        vec4 c = viewProj * vec4(S, 1.0);
+        float sampleEye = eyeDepth(c.z / c.w);
+        float sceneEye = eyeDepth(rawDepth(uvOfClip(c)));
+        // the scene is in front of the sample (within the radius: no halos around far-apart objects)
+        float range = smoothstep(0.0, 1.0, ssao.y / max(abs(eye0 - sceneEye), 1e-4));
+        occ += (sceneEye < sampleEye - 0.002 * eye0 ? 1.0 : 0.0) * range;
+    }
+    float fade = 1.0 - smoothstep(ssao.w * 0.8, ssao.w, eye0);
+    return pow(clamp(1.0 - occ / n * fade, 0.0, 1.0), ssao.x);
+}
+float gaussCoc(vec2 uv) { return clamp((eyeDepth(rawDepth(uv)) - dof.x) / max(dof.y - dof.x, 1e-4), 0.0, 1.0); }
+float bokehCoc(vec2 uv) {
+    float d = max(eyeDepth(rawDepth(uv)), 1e-4);
+    return clamp((1.0 - dof.x / d) * dof.y, -dof.z, dof.z);
+}
+vec2 paniniGeneric(vec2 viewPos, float d) {
+    float viewDist = 1.0 + d;
+    float viewHypSq = viewPos.x * viewPos.x + viewDist * viewDist;
+    float isectD = viewPos.x * d;
+    float isectDiscrim = viewHypSq - isectD * isectD;
+    float cylDistMinusD = (-isectD * viewPos.x + viewDist * sqrt(isectDiscrim)) / viewHypSq;
+    float cylDist = cylDistMinusD + d;
+    vec2 cylPos = viewPos * (cylDist / viewDist);
+    return cylPos / (cylDist - d);
+}
+vec4 depthPass(int mode) {
+    vec2 uv = vUv;
+    if (mode == 11) {
+        float v = ambientVisibility(uv);
+        return vec4(v, v, v, 1.0);
+    } else if (mode == 12) {
+        // AO blurred 3 x 3, multiplied into the image through the transmittance blend
+        float ao = 0.0;
+        for (int y = -1; y <= 1; y++)
+            for (int x = -1; x <= 1; x++) ao += texture(srcTex, uv + vec2(float(x), float(y)) * texel.xy).r;
+        return vec4(0.0, 0.0, 0.0, ao / 9.0);
+    } else if (mode == 13) {
+        return vec4(tap(uv), gaussCoc(uv));
+    } else if (mode == 14) {
+        // separable blur weighted by the samples' CoC (no sharp foreground bleeding)
+        vec4 c0 = texture(srcTex, uv);
+        vec3 sum = c0.rgb * 0.2270270 * max(c0.a, 1e-3);
+        float wsum = 0.2270270 * max(c0.a, 1e-3);
+        float hq = dofDir.z;
+        for (int i = 1; i <= 6; i++) {
+            if (i > 4 && hq < 0.5) break;
+            float fi = float(i);
+            float w = exp(-fi * fi / (hq > 0.5 ? 18.0 : 8.0));
+            vec4 a = texture(srcTex, uv + dofDir.xy * fi), b = texture(srcTex, uv - dofDir.xy * fi);
+            sum += a.rgb * w * a.a + b.rgb * w * b.a;
+            wsum += w * (a.a + b.a);
+        }
+        return vec4(sum / max(wsum, 1e-4), c0.a);
+    } else if (mode == 15) {
+        return vec4(mix(tap(uv), texture(secondTex, uv).rgb, gaussCoc(uv)), 1.0);
+    } else if (mode == 16) {
+        return vec4(tap(uv), bokehCoc(uv) / dof.z * 0.5 + 0.5);
+    } else if (mode == 17) {
+        // gather over a disc of max radius (golden-angle spiral), shaped by the aperture blades
+        vec4 c0 = texture(srcTex, uv);
+        float coc0 = abs(c0.a * 2.0 - 1.0);
+        vec3 sum = c0.rgb;
+        float wsum = 1.0;
+        float seg = 6.2831853 / bokeh.x;
+        for (int i = 1; i < 48; i++) {
+            float fi = float(i);
+            float r = sqrt(fi / 48.0);
+            float th = fi * 2.3999632;
+            float a = mod(th - bokeh.y, seg) - seg * 0.5;
+            r *= mix(cos(seg * 0.5) / cos(a), 1.0, bokeh.z);
+            vec4 s = texture(srcTex, uv + vec2(cos(th), sin(th)) * r * vec2(dof.w, 1.0) * dof.z);
+            float sc = abs(s.a * 2.0 - 1.0);
+            float w = smoothstep(r - 0.1, r, max(sc, min(sc, coc0)));
+            sum += s.rgb * w;
+            wsum += w;
+        }
+        return vec4(sum / wsum, c0.a);
+    } else if (mode == 18) {
+        float t = clamp(abs(bokehCoc(uv)) / dof.z * 3.0, 0.0, 1.0);
+        return vec4(mix(tap(uv), texture(secondTex, uv).rgb, t), 1.0);
+    } else if (mode == 19) {
+        // camera motion blur: each pixel reprojected with the previous frame's view-projection
+        vec3 P = worldAt(uv, min(rawDepth(uv), 0.9999999));
+        vec2 vel = (uv - uvOfClip(prevViewProj * vec4(P, 1.0))) * motion.x;
+        float len = length(vel);
+        if (len > motion.y) vel *= motion.y / len;
+        if (len < 1e-5) return vec4(tap(uv), 1.0);
+        vec3 sum = vec3(0.0);
+        float n = motion.z;
+        for (int i = 0; i < 12; i++) {
+            if (float(i) >= n) break;
+            sum += tap(uv + vel * ((float(i) + 0.5) / n - 0.5));
+        }
+        return vec4(sum / n, 1.0);
+    }
+    // 20: Panini projection
+    vec2 viewPos = (2.0 * uv - 1.0) * panini.xy * panini.w;
+    vec2 p = paniniGeneric(viewPos, panini.z) / panini.xy * 0.5 + 0.5;
+    return vec4(tap(p), 1.0);
+}
 
 void main() {
     int mode = int(texel.z + 0.5);
@@ -233,6 +379,8 @@ void main() {
             if (pc.w <= 0.0 || puv.x < 0.0 || puv.y < 0.0 || puv.x > 1.0 || puv.y > 1.0) outColor = cur;
             else outColor = mix(cur, clamp(texture(secondTex, puv), lo, hi), 0.9);
         }
+    } else if (mode >= 11) {
+        outColor = depthPass(mode);
     } else if (mode == 10) {
         // the full-resolution depth picks among the 4 fog texels around this pixel (bilinear x depth similarity)
         float e0 = eyeDepth(texture(depthTex, vUv).r);

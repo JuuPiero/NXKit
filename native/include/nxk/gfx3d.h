@@ -254,10 +254,47 @@ struct VolumetricFog3D {
     bool temporal = true;           // blend with the previous frames
 };
 
+// passes reading the HDR image's depth (URP's names and defaults; need postProcess's `view`), in this order:
+// ambient occlusion (multiplied into the image, before the fog), then depth of field, camera motion blur, Panini
+// projection (full-resolution copies of the image, before exposure / bloom)
+struct Ssao3D {
+    bool enabled = false;
+    float intensity = 3;            // exponent of the visibility
+    float radius = 0.035f;          // world units
+    float falloffDistance = 100;    // fades out up to this eye distance
+    int samples = 8;                // per pixel (at most 16)
+    bool downsample = false;        // half resolution
+};
+struct DepthOfField3D {
+    int mode = 0;                   // 0 off, 1 Gaussian (far blur from start to end), 2 Bokeh (thin lens)
+    float gaussianStart = 10, gaussianEnd = 30, gaussianMaxRadius = 1;
+    bool highQualitySampling = false;
+    float focusDistance = 10, focalLength = 50, aperture = 5.6f;  // Bokeh: units, mm, f-stop
+    int bladeCount = 5;
+    float bladeCurvature = 1, bladeRotation = 0;                    // 0..1, degrees
+};
+struct MotionBlur3D {
+    float intensity = 0;            // 0 = off: blur along the camera's motion since the previous postProcess
+    float clamp = 0.05f;            // longest blur (fraction of the screen)
+    int samples = 4;                // 4 / 8 / 12
+    bool reset = false;             // no previous frame (scene change, camera cut)
+};
+struct Panini3D {
+    float distance = 0;             // 0 = off (perspective views only)
+    float cropToFit = 1;
+};
+struct PostPasses3D {
+    Ssao3D ssao;
+    DepthOfField3D depthOfField;
+    MotionBlur3D motionBlur;
+    Panini3D panini;
+};
+
 // `hdr`: RGBA16F render texture of linear color; draws every pixel of the current target. `fxaa`: the result goes
 // through an LDR texture and FXAA (edge smoothing) on its way to the target
 void postProcess(TextureId hdr, const OutputTransform& output, const Bloom3D& bloom, bool fxaa = false,
-                 const Exposure3D* exposure = nullptr, const View3D* view = nullptr, const VolumetricFog3D* fog = nullptr);
+                 const Exposure3D* exposure = nullptr, const View3D* view = nullptr, const VolumetricFog3D* fog = nullptr,
+                 const PostPasses3D* passes = nullptr);
 
 // projection matrices for clip z in [0, 1] (fovY in radians)
 void perspective(float fovY, float aspect, float zNear, float zFar, float out[16]);
