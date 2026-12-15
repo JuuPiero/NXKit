@@ -157,6 +157,7 @@ struct Mesh {
     DkMemBlock mem = nullptr;
     uint32_t vertexCount = 0, indexCount = 0, indexOffset = 0, bytes = 0;
     uint32_t vertexBytes = 0;  // one vertex copy (dynamic meshes: kFrames copies, the frame's at g_ring)
+    uint32_t uv1Offset = 0;    // createMesh uv1: 2 floats per vertex after the indices (0 = none)
     bool dynamic = false;
 };
 std::vector<Mesh> g_meshes;  // index = id - 1
@@ -1029,7 +1030,8 @@ struct DrawUbo {
     float color[4], emission[4], surface[4], uvTransform[4], extra[4];
     float maps[4];   // normal scale, normal map bound, metallic map (0 none, 1 glTF, 2 Unity), emission map bound
     float maps2[4];  // occlusion strength, occlusion channel (0 R, 1 G), occlusion map bound
-    float grassWind[4], grassTint[4];  // grass_vsh only (drawGrass)
+    // grass_vsh (drawGrass): wind / tint; meshes: aux0 = the lightmap's uv1 transform (maps2[3] = lightmap bound)
+    float aux0[4], aux1[4];
 };
 struct PostUbo {
     float texel[4], bloomParams[4], bloomTint[4];
@@ -1109,9 +1111,15 @@ void bindMeshShaders(int pipe, MeshShaderId program = 0) {
         attribs[0].bufferId = 0; attribs[0].offset = 0; attribs[0].size = DkVtxAttribSize_3x32; attribs[0].type = DkVtxAttribType_Float;
         attribs[1].bufferId = 0; attribs[1].offset = 12; attribs[1].size = DkVtxAttribSize_3x32; attribs[1].type = DkVtxAttribType_Float;
         attribs[2].bufferId = 0; attribs[2].offset = 24; attribs[2].size = DkVtxAttribSize_2x32; attribs[2].type = DkVtxAttribType_Float;
+        // uv1 (lightmaps): buffer 1, bound by drawMesh to the mesh's uv1 (or its vertices: read, unused)
+        attribs[3].bufferId = 1; attribs[3].offset = 0; attribs[3].size = DkVtxAttribSize_2x32; attribs[3].type = DkVtxAttribType_Float;
+        dkCmdBufBindVtxAttribState(g_cmd, attribs, 4);
+        DkVtxBufferState vbs[2] = {{(uint32_t)sizeof(Vertex3D), 0}, {8, 0}};
+        dkCmdBufBindVtxBufferState(g_cmd, vbs, 2);
+        return;
     }
     dkCmdBufBindVtxAttribState(g_cmd, attribs, 3);
-    DkVtxBufferState vbs = {pipe ? (uint32_t)sizeof(VertexColor3D) : (uint32_t)sizeof(Vertex3D), 0};
+    DkVtxBufferState vbs = {(uint32_t)sizeof(VertexColor3D), 0};
     dkCmdBufBindVtxBufferState(g_cmd, &vbs, 1);
 }
 
@@ -1122,7 +1130,7 @@ void bindMeshPipeline() {
 
 }  // namespace
 
-static MeshId makeMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, bool dynamic) {
+static MeshId makeMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, bool dynamic, const float* uv1 = nullptr) {
     if (!g_dev || (!vertices && !dynamic) || !indices || !vertexCount || !indexCount) return 0;
     Mesh m;
     m.vertexCount = vertexCount;
@@ -1130,7 +1138,8 @@ static MeshId makeMesh(const Vertex3D* vertices, uint32_t vertexCount, const uin
     m.dynamic = dynamic;
     m.vertexBytes = alignUp(vertexCount * (uint32_t)sizeof(Vertex3D), 256);
     m.indexOffset = m.vertexBytes * (dynamic ? kFrames : 1);
-    m.bytes = alignUp(m.indexOffset + indexCount * 4, DK_MEMBLOCK_ALIGNMENT);
+    if (uv1) m.uv1Offset = alignUp(m.indexOffset + indexCount * 4, 256);
+    m.bytes = alignUp(uv1 ? m.uv1Offset + vertexCount * 8 : m.indexOffset + indexCount * 4, DK_MEMBLOCK_ALIGNMENT);
     m.mem = makeBlock(m.bytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     if (!m.mem) return 0;
     uint8_t* cpu = (uint8_t*)dkMemBlockGetCpuAddr(m.mem);
@@ -1139,6 +1148,7 @@ static MeshId makeMesh(const Vertex3D* vertices, uint32_t vertexCount, const uin
         else memset(cpu + k * m.vertexBytes, 0, vertexCount * sizeof(Vertex3D));
     }
     memcpy(cpu + m.indexOffset, indices, indexCount * 4);
+    if (uv1) memcpy(cpu + m.uv1Offset, uv1, (size_t)vertexCount * 8);
     g_meshBytes += m.bytes;
     for (size_t i = 0; i < g_meshes.size(); i++)
         if (!g_meshes[i].mem) {
@@ -1149,8 +1159,8 @@ static MeshId makeMesh(const Vertex3D* vertices, uint32_t vertexCount, const uin
     return (MeshId)g_meshes.size();
 }
 
-MeshId createMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount) {
-    return makeMesh(vertices, vertexCount, indices, indexCount, false);
+MeshId createMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, const float* uv1) {
+    return makeMesh(vertices, vertexCount, indices, indexCount, false, uv1);
 }
 
 MeshId createDynamicMesh(uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount) {
@@ -1344,15 +1354,15 @@ static void prepareDraw(const Draw3D& d, int pipe) {
     memcpy(u.uvTransform, d.uvTransform, sizeof u.uvTransform);
     u.extra[0] = d.receiveShadows ? 1.0f : 0.0f;
     u.extra[1] = u.extra[2] = u.extra[3] = 0;
-    memset(u.grassWind, 0, sizeof u.grassWind);
-    memset(u.grassTint, 0, sizeof u.grassTint);
+    memset(u.aux0, 0, sizeof u.aux0);
+    memset(u.aux1, 0, sizeof u.aux1);
     if (pipe == 3 && g_grassParams) {
         const Grass3D& g = *g_grassParams;
         u.extra[1] = 1;      // lit like the ground: no back-face flip
         u.extra[2] = 0.85f;  // three's grass keeps 15 % of the specular
         u.extra[3] = g.billboard ? 1.0f : 0.0f;
-        u.grassWind[0] = g.windSpeed, u.grassWind[1] = g.windStrength, u.grassWind[2] = g.windAmount, u.grassWind[3] = g.distance > 1 ? g.distance : 1;
-        set3(u.grassTint, g.windTint, g.time);
+        u.aux0[0] = g.windSpeed, u.aux0[1] = g.windStrength, u.aux0[2] = g.windAmount, u.aux0[3] = g.distance > 1 ? g.distance : 1;
+        set3(u.aux1, g.windTint, g.time);
     }
     u.maps[0] = d.normalScale;
     u.maps[1] = d.normalMap ? 1.0f : 0.0f;
@@ -1362,6 +1372,10 @@ static void prepareDraw(const Draw3D& d, int pipe) {
     u.maps2[1] = d.occlusionChannel ? 1.0f : 0.0f;
     u.maps2[2] = d.occlusionMap ? 1.0f : 0.0f;
     u.maps2[3] = 0;
+    if (!pipe && !d.shader && d.lightMap) {
+        u.maps2[3] = 1;
+        memcpy(u.aux0, d.lightMapTransform, sizeof u.aux0);
+    }
 
     // mirrored transforms turn the winding around
     Cull cull = d.cull;
@@ -1416,6 +1430,7 @@ static void prepareDraw(const Draw3D& d, int pipe) {
         if (d.occlusionMap) bindTex3D(6, d.occlusionMap);
         if (d.emissionMap) bindTex3D(7, d.emissionMap);
     }
+    if (!program && !pipe && d.lightMap) bindTex3D(13, d.lightMap);
     if (s.pipe != pipe || s.program != program) {
         bindMeshShaders(pipe, program);
         s.pipe = pipe;
@@ -1464,9 +1479,17 @@ MeshShaderId createMeshShader(const void* vsh, uint32_t vshSize, const void* fsh
 void drawMesh(MeshId id, const Draw3D& d) {
     if (!g_in3D || !id || id > g_meshes.size() || !g_meshes[id - 1].mem) return;
     const Mesh& m = g_meshes[id - 1];
-    prepareDraw(d, 0);
+    if (d.lightMap && !m.uv1Offset) {  // no uv1: drawn without the lightmap
+        Draw3D dn = d;
+        dn.lightMap = 0;
+        prepareDraw(dn, 0);
+    } else {
+        prepareDraw(d, 0);
+    }
     DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem);
     dkCmdBufBindVtxBuffer(g_cmd, 0, base + (m.dynamic ? (DkGpuAddr)g_ring * m.vertexBytes : 0), m.vertexBytes);
+    if (m.uv1Offset) dkCmdBufBindVtxBuffer(g_cmd, 1, base + m.uv1Offset, m.vertexCount * 8);
+    else dkCmdBufBindVtxBuffer(g_cmd, 1, base, m.vertexBytes);
     dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, base + m.indexOffset);
     dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, m.indexCount, 1, 0, 0, 0);
     g_stats.drawCalls++;

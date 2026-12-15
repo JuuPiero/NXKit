@@ -5,11 +5,13 @@
 layout (location = 0) in vec3 inPos;
 layout (location = 1) in vec3 inNormal;
 layout (location = 2) in vec2 inUv;
+layout (location = 3) in vec2 inUv1;  // lightmap uv (meshes created with uv1)
 
 layout (location = 0) out vec3 vWorld;
 layout (location = 1) out vec3 vNormal;
 layout (location = 2) out vec2 vUv;
 layout (location = 3) out vec4 vColor;  // meshc_vsh: the vertex color
+layout (location = 4) out vec2 vUv1;    // lightmap uv (Draw.maps2.w = 1)
 
 struct Light {
     vec4 position;   // xyz, w = type (0 directional, 1 point, 2 spot)
@@ -46,6 +48,10 @@ layout (std140, binding = 1) uniform Draw {
     vec4 emission;      // w = 1 unlit
     vec4 surface;       // metallic, roughness, alpha cutoff, texture bound
     vec4 uvTransform;
+    vec4 extra;
+    vec4 maps;
+    vec4 maps2;         // w = 1 lightmap
+    vec4 aux0;          // lightmap: uv1 * xy + zw
 };
 
 void main() {
@@ -54,5 +60,6 @@ void main() {
     vNormal = mat3(normal0.xyz, normal1.xyz, normal2.xyz) * inNormal;
     vUv = inUv * uvTransform.xy + uvTransform.zw;
     vColor = vec4(1.0);
+    vUv1 = inUv1 * aux0.xy + aux0.zw;
     gl_Position = viewProj * w;
 }

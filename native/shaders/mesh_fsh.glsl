@@ -199,6 +199,9 @@ float localShadow(int tile, bool point, vec3 N, vec3 L) {
     return mix(1.0, s, prm.x);
 }
 
+// the built-in main's baked lightmap: irradiance / pi replacing the hemisphere ambient (x < 0 = none)
+vec3 gLightmap = vec3(-1.0);
+
 // lit color (linear) of a surface: base color, world normal facing the viewer, metallic, roughness, ambient occlusion
 // of the indirect light (Lambert + GGX for every light, the shadow of one, hemisphere ambient, environment reflection)
 vec3 shadeAO(vec3 baseRgb, vec3 N, float metallic, float roughness, float ao) {
@@ -246,7 +249,7 @@ vec3 shadeAO(vec3 baseRgb, vec3 N, float metallic, float roughness, float ao) {
         direct += radiance * (diffuse / PI + F * (min(ggx(NdH, a) * visibility(NdL, NdV, a), 100.0 / PI) * (1.0 - extra.z)));
     }
     vec3 R = reflect(-V, N);
-    vec3 ambient = hemisphere(N) * diffuse / PI;
+    vec3 ambient = gLightmap.x >= 0.0 ? gLightmap * diffuse : hemisphere(N) * diffuse / PI;
     vec3 spec = environment(R, rough) * envBRDF(f0, rough, NdV) * (1.0 - extra.z);
     return direct + (ambient + spec) * ao;
 }
@@ -268,6 +271,8 @@ layout (binding = 4) uniform sampler2D normalMap;
 layout (binding = 5) uniform sampler2D metallicMap;
 layout (binding = 6) uniform sampler2D occlusionMap;
 layout (binding = 7) uniform sampler2D emissionMap;
+layout (binding = 13) uniform sampler2D lightMapTex;  // Draw3D::lightMap (RGBM: rgb² x a x 16 = irradiance / pi)
+layout (location = 4) in vec2 vUv1;
 
 // tangent-space normal -> world, frame from screen derivatives (three.js getTangentFrame; face = -1 on back faces). uvs
 // run top-down (v 0 = the first texture row), so the bitangent points down the image and a normal map's green up
@@ -307,6 +312,10 @@ void main() {
         if (maps2.z > 0.5) {
             vec4 o = texture(occlusionMap, vUv);
             ao = mix(1.0, maps2.y > 0.5 ? o.g : o.r, maps2.x);
+        }
+        if (maps2.w > 0.5) {
+            vec4 l = texture(lightMapTex, vUv1);
+            gLightmap = l.rgb * l.rgb * (l.a * 16.0);
         }
         c = shadeAO(base.rgb, N, metallic, rough, ao);
     }

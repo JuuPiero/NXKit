@@ -37,7 +37,9 @@ native/include/nxk/   header C++
                vào ring của frame, một id dùng chung cho drawMeshInstanced và drawShadowCasterInstanced); cỏ terrain
                (createGrass: buffer instance tĩnh — gốc, kích thước, góc, pha, pháp tuyến mặt đất, màu sRGB —, drawGrass
                với grass_vsh.glsl: gió, thu nhỏ dần trước khoảng cách detail, hai quad chéo hoặc billboard; mesh_fsh
-               không lật pháp tuyến mặt sau và giảm specular cho cỏ; destroyGrass giải phóng sau khi frame dùng nó xong)
+               không lật pháp tuyến mặt sau và giảm specular cho cỏ; destroyGrass giải phóng sau khi frame dùng nó xong);
+               lightmap (createMesh nhận uv1 tuỳ chọn, Draw3D::lightMap + lightMapTransform: texture RGBM, E/π =
+               rgb² × a × 16, thay ánh sáng môi trường khuếch tán; chỉ chương trình có sẵn, mesh không có uv1 bỏ qua)
   input.h      nút / cần analog / cảm ứng, input kịch bản (addReplay)
   audio.h      xuất âm thanh: audout 48 kHz stereo s16, luồng riêng gọi hàm trộn của app cho từng buffer
   net.h        mạng (socket BSD của libnx): TCP / UDP không chặn, WebSocket (client + server), HTTP/1.1 client

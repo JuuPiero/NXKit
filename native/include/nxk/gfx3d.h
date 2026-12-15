@@ -35,8 +35,9 @@ static_assert(sizeof(VertexColor3D) == 24, "vertex layout");
 
 using MeshId = uint32_t;  // 0 = none
 
-// a static mesh in GPU memory (copied: the arrays can be freed)
-MeshId createMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount);
+// a static mesh in GPU memory (copied: the arrays can be freed). `uv1` (vertexCount x 2 floats, optional) = a second
+// uv set read only by lightmapped draws (Draw3D::lightMap)
+MeshId createMesh(const Vertex3D* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, const float* uv1 = nullptr);
 // a mesh whose vertices change every frame (CPU skinning, morphing): one vertex copy per frame in flight, written
 // by updateMesh between gfx::beginFrame and the draws that use it; indices fixed
 MeshId createDynamicMesh(uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount);
@@ -173,6 +174,11 @@ struct Draw3D {
     TextureId occlusionMap = 0;    // ambient occlusion of the indirect light (ambient + environment)
     float occlusionStrength = 1;
     TextureId emissionMap = 0;     // sRGB texels multiplying `emission`
+    // baked lightmap (built-in program, meshes created with uv1): replaces the ambient light (hemisphere + environment
+    // diffuse; reflections stay). Texels = RGBM of the irradiance over pi (what multiplies the albedo): L = rgb² x a x 16
+    // (a = the range, rgb with a square-root curve); sampled at uv1 * xy + zw (v 0 = the image's first row)
+    TextureId lightMap = 0;
+    float lightMapTransform[4] = {1, 1, 0, 0};
     Blend blend = Blend::None;   // None = opaque; Normal / Add / Multiply...: color x alpha blended
     Cull cull = Cull::Back;
     bool depthWrite = true;
