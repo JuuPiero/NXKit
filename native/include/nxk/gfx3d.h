@@ -68,7 +68,9 @@ struct Shadow3D {
     float strength = 1;        // 0..1
     float normalBias = 0.05f;  // receiver offset along its normal (world units)
     float depthBias = 0.0005f; // compared depth offset (clip z)
-    bool soft = true;          // 3 x 3 filtered taps, else one
+    bool soft = true;          // filtered (see quality), else one tap
+    int quality = 0;           // soft filter: 0 = 3 x 3 taps, 1 = 16 Vogel taps (3 texels), 2 = contact hardening (PCSS-like)
+    float penumbra = 0;        // quality 2: penumbra texels per unit of map depth (clip z): depth span x 2 tan(sun angle / 2) / texel
 };
 
 // one tile of the point / spot shadow atlas (View3D::localShadowMap)

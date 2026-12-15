@@ -120,7 +120,34 @@ vec3 outputTransform(vec3 c) {
     return clamp(c, 0.0, 1.0);
 }
 
-// 1 = lit, 0 = in shadow (3 x 3 hardware-filtered taps when soft)
+// soft filters of the directional shadow (PiaEngine render-three shadows.ts piaFilterShadow): Vogel disk taps rotated
+// per pixel; contact hardening = blocker search by depth thresholds (a compared map can't be read raw): F(d) =
+// shadowed fraction at z - d over the penumbra d would cast, mean blocker distance = integral of F / F(0)
+float shadowIgn() { return fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))); }
+float shadowTaps(vec3 c, float radius, float phi, int n) {
+    float s = 0.0;
+    for (int i = 0; i < n; i++) {
+        float r = sqrt((float(i) + 0.5) / float(n)), th = float(i) * 2.39996323 + phi;
+        s += texture(shadowTex, vec3(c.xy + vec2(cos(th), sin(th)) * r * radius, c.z));
+    }
+    return s / float(n);
+}
+float filterShadow(vec3 c, float texel, float mode) {
+    float phi = shadowIgn() * 6.2831853;
+    if (mode > 1.5) return shadowTaps(c, 3.0 * texel, phi, 16);
+    float k = -mode;
+    const float P0 = 2.0, P1 = 6.0, P2 = 16.0, P3 = 48.0;
+    float f0 = 1.0 - shadowTaps(c, texel, phi, 4);
+    float f1 = 1.0 - shadowTaps(vec3(c.xy, c.z - P0 / k), 0.5 * P1 * texel, phi + 1.3, 6);
+    float f2 = 1.0 - shadowTaps(vec3(c.xy, c.z - P1 / k), 0.5 * P2 * texel, phi + 2.6, 6);
+    float f3 = 1.0 - shadowTaps(vec3(c.xy, c.z - P2 / k), 0.5 * P3 * texel, phi + 3.9, 6);
+    float fMax = max(max(f0, f1), max(f2, f3));
+    if (fMax <= 0.0) return 1.0;
+    float area = (f0 + f1) * 0.5 * P0 + (f1 + f2) * 0.5 * (P1 - P0) + (f2 + f3) * 0.5 * (P2 - P1) + f3 * (P3 - P2);
+    return shadowTaps(c, 0.5 * clamp(area / fMax, 1.0, P3) * texel, phi, 16);
+}
+
+// 1 = lit, 0 = in shadow (filtered when soft: shadowParams2.y = 1 3 x 3 taps, 2 Vogel taps, < 0 contact hardening)
 float shadowFactor(vec3 N) {
     vec4 p = shadowMatrix * vec4(vWorld + N * shadowParams.w, 1.0);
     p.xyz /= p.w;
@@ -128,7 +155,9 @@ float shadowFactor(vec3 N) {
     vec2 uv = vec2(p.x * 0.5 + 0.5, 0.5 - 0.5 * p.y);
     float z = p.z - shadowParams2.x;
     float s;
-    if (shadowParams2.y > 0.5) {
+    if (shadowParams2.y > 1.5 || shadowParams2.y < 0.0) {
+        s = filterShadow(vec3(uv, z), shadowParams.z, shadowParams2.y);
+    } else if (shadowParams2.y > 0.5) {
         s = 0.0;
         for (int y = -1; y <= 1; y++)
             for (int x = -1; x <= 1; x++) s += texture(shadowTex, vec3(uv + vec2(x, y) * shadowParams.z, z));

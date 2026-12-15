@@ -1156,7 +1156,8 @@ void begin3D(const View3D& v) {
         u.shadowParams[2] = 1.0f / (float)g_tex[sh.map - 1].w;
         u.shadowParams[3] = sh.normalBias;
         u.shadowParams2[0] = sh.depthBias;
-        u.shadowParams2[1] = sh.soft ? 1.0f : 0.0f;
+        // filter mode: 0 hard, 1 = 3 x 3, 2 = 16 Vogel taps, < 0 = contact hardening with -mode penumbra texels per unit depth
+        u.shadowParams2[1] = !sh.soft ? 0.0f : sh.quality >= 2 && sh.penumbra > 0 ? -sh.penumbra : sh.quality >= 1 ? 2.0f : 1.0f;
     }
     DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo3dMem);
     dkCmdBufPushConstants(g_cmd, ubo, kFrameUboSize, 0, sizeof u, &u);
