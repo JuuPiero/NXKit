@@ -390,9 +390,16 @@ struct ImagePasses3D {
     ScreenSpaceReflections3D reflections;
     const VolumetricFog3D* fog = nullptr;
     TemporalAA3D taa;
-    uint32_t camera = 0;            // one history is kept: another camera (or `reset`) starts it over
-    bool reset = false;
+    bool reset = false;             // no previous frames (camera cut)
 };
+// The images and histories of postProcess / imagePasses (adapted exposure, fog, motion blur, reflections, temporal AA) are kept
+// per camera: name the camera the next calls draw for (any key; 0 until the first call). Unused ones are freed
+void useHistory(uint32_t camera);
+void resetHistories();              // scene change: every camera starts over
+// a smaller image enlarged onto the current target (beginTarget; whole target, outside 3D), filtered as linear colors: bilinear,
+// nearest neighbour, or FSR 1-like (Lanczos-2 without ringing, then contrast-adaptive sharpening 0..1)
+enum class UpscaleFilter : uint8_t { Bilinear, Point, FSR };
+void upscale(TextureId source, UpscaleFilter filter, float sharpness = 0.92f);
 // Color grading baked on the GPU into a LUT for OutputTransform::lut (URP's Uber grading steps in order; colors linear unless
 // `display`). `target` = createRenderTexture(n * n, n), `lutSize` = n. Call it inside a frame, outside 3D; the caller's
 // target is bound again by its next beginTarget.

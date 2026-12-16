@@ -245,6 +245,40 @@ vec4 sharpen(vec2 uv) {
     return vec4((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 1.0);
 }
 
+// enlarging a low-resolution image (gfx::upscale): nearest neighbour
+vec4 upscalePoint(vec2 uv) { return vec4(tap((floor(uv * size.zw) + 0.5) * size.xy), 1.0); }
+// Lanczos-2 over the 4 x 4 source texels around the output pixel, clamped to the 2 x 2 nearest (no ringing)
+float lanczos2(float x) {
+    x = abs(x);
+    if (x < 1e-4) return 1.0;
+    if (x >= 2.0) return 0.0;
+    float px = 3.14159265 * x;
+    return 2.0 * sin(px) * sin(px * 0.5) / (px * px);
+}
+vec4 upscaleLanczos(vec2 uv) {
+    vec2 p = uv * size.zw - 0.5;
+    vec2 b = floor(p), f = p - b;
+    vec3 sum = vec3(0.0), mn = vec3(1e9), mx = vec3(-1e9);
+    float wsum = 0.0;
+    for (float y = -1.0; y < 2.5; y += 1.0) {
+        float wy = lanczos2(y - f.y);
+        for (float x = -1.0; x < 2.5; x += 1.0) {
+            float w = lanczos2(x - f.x) * wy;
+            vec3 c = tap((b + vec2(x, y) + 0.5) * size.xy);
+            sum += c * w;
+            wsum += w;
+            if (x > -0.5 && x < 1.5 && y > -0.5 && y < 1.5) mn = min(mn, c), mx = max(mx, c);
+        }
+    }
+    return vec4(clamp(sum / wsum, mn, mx), 1.0);
+}
+// p1.x = 1: the target holds sRGB bytes
+vec4 shown(vec4 c) {
+    if (p1.x < 0.5) return c;
+    vec3 v = clamp(c.rgb, 0.0, 1.0);
+    return vec4(mix(v * 12.92, 1.055 * pow(v, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, v)), c.a);
+}
+
 void main() {
     float mode = zParams.w;
     if (mode < 0.5) outColor = decal(vUv);
@@ -257,5 +291,8 @@ void main() {
         float a = rawDepth(vUv) >= 0.999999 ? 0.0 : clamp(p0.x * r.a, 0.0, 1.0);
         outColor = vec4(r.rgb / max(r.a, 1e-5) * a, 1.0 - a);
     } else if (mode < 5.5) outColor = temporalAA(vUv);
-    else outColor = sharpen(vUv);
+    else if (mode < 6.5) outColor = shown(sharpen(vUv));
+    else if (mode < 7.5) outColor = shown(vec4(tap(vUv), 1.0));
+    else if (mode < 8.5) outColor = shown(upscalePoint(vUv));
+    else outColor = shown(upscaleLanczos(vUv));
 }

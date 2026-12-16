@@ -232,7 +232,7 @@ float shadowFactor(vec3 N) {
     return mix(1.0, s, shadowParams.y);
 }
 
-// 1 = lit, 0 = in shadow: a point / spot light's atlas tile (point: the cube face of the major axis, faces +X -X +Y -Y
+// 1 = lit, 0 = in shadow: a light's atlas tile (point: the cube face of the major axis, faces +X -X +Y -Y
 // +Z -Z); L = towards the light
 float localShadow(int tile, bool point, vec3 N, vec3 L) {
     if (point) {
@@ -286,7 +286,7 @@ vec3 lightAt(int i, vec3 N, bool back, out vec3 L) {
     if (atten <= 0.0 || (!back && dot(N, L) <= 0.0)) return vec3(0.0);
     if (extra.x > 0.5) {
         if (i == int(shadowParams.x)) atten *= shadowFactor(N);
-        else if (li.params.z > -0.5) atten *= localShadow(int(li.params.z), li.position.w < 1.5, N, L);
+        else if (li.params.z > -0.5) atten *= localShadow(int(li.params.z), li.position.w > 0.5 && li.position.w < 1.5, N, L);
     }
     return li.color.rgb * atten;
 }

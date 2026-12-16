@@ -85,7 +85,9 @@ struct Tex {
     bool cube = false;   // createCubeTexture: 6 faces, `levels` mips
     bool rgba8 = false;  // RGBA8_Unorm: has an sRGB view
     bool half = false;   // RGBA16_Float: linear colors
+    bool linear = false;  // render textures whose texels read as linear colors (RGBA16F, RGBA8_sRGB)
     uint8_t levels = 1, texelBytes = 4;
+    TextureId depthView = 0;  // hdrDepthView: the alias sampling `ds`
     Filter filter = Filter::Linear;
     Wrap wrap = Wrap::Clamp;
     uint32_t bytes = 0;
@@ -229,22 +231,21 @@ std::vector<InstanceBuf> g_instBufs;  // index = (id & ~kStaticInstances) - 1
 struct BloomChain {
     int w = 0, h = 0, levels = 0;
     TextureId down[8] = {}, up[8] = {};
-} g_bloom;
-TextureId g_fxaaRT = 0;  // postProcess with FXAA: the composite's LDR image
+};
 // postProcess with automatic exposure: 64 / 16 / 4 / 1 luminance reduction + the adapted value ping-pong (1 x 1)
 struct ExposureChain {
     TextureId lum[4] = {}, hist[2] = {};
     int read = 0;
     bool valid = false;
-} g_exposure;
-// postProcess with volumetric fog: half-resolution march + history ping-pong, a view of the HDR image's depth
+};
+// volumetric fog: half-resolution march + history ping-pong
 struct FogChain {
-    TextureId march = 0, hist[2] = {}, depth = 0, depthOf = 0;
+    TextureId march = 0, hist[2] = {};
     int w = 0, h = 0, read = 0;
     bool valid = false;
     uint32_t frame = 0;
     float prevViewProj[16];
-} g_fog;
+};
 // postProcess passes (PostPasses3D): full-resolution ping-pong copies of the image, half-resolution depth of field,
 // the AO image; the camera's previous view-projection (motion blur)
 struct PassChain {
@@ -252,15 +253,31 @@ struct PassChain {
     int w = 0, h = 0, aoW = 0, aoH = 0;
     bool motionValid = false;
     float prevViewProj[16];
-} g_passes;
-// imagePasses: reflection trace + histories (reflections, temporal AA) ping-pong of one camera
+};
+// imagePasses: reflection trace + histories (reflections, temporal AA) ping-pong
 struct ImageChain {
     TextureId trace = 0, ssr[2] = {}, taa[2] = {};
     int w = 0, h = 0, ssrRead = 0, taaRead = 0;
     bool ssrValid = false, taaValid = false;
-    uint32_t camera = 0, frame = 0;
+    uint32_t frame = 0;
     float prevViewProj[16], prevJitter[2] = {};
-} g_image;
+};
+// The passes' images and histories are kept per camera (useHistory): cameras of different sizes never recreate each
+// other's images, and each one reprojects into its own previous frame. Dropped when unused for a while.
+struct CameraImages {
+    uint32_t camera = 0, lastFrame = 0;
+    BloomChain bloom;
+    TextureId fxaa = 0;  // postProcess with FXAA: the composite's LDR image
+    ExposureChain exposure;
+    FogChain fog;
+    PassChain passes;
+    ImageChain image;
+    TextureId upscaled = 0;  // upscale: the enlarged image before its sharpening
+};
+std::vector<CameraImages*> g_cameras;
+CameraImages* g_cam = nullptr;
+CameraImages& cam();
+void dropUnusedHistories();
 struct State3D {
     Blend blend = Blend::None;
     Cull cull = Cull::None;
@@ -477,7 +494,7 @@ void bindState(bool framed) {
     }
     {
         const Tex& t = g_tex[(s.tex ? s.tex : g_white) - 1];
-        float mode = t.premultiplied ? 0.0f : 1.0f;
+        float mode = t.half || t.linear ? 2.0f : t.premultiplied ? 0.0f : 1.0f;
         if (mode != g_fragMode || s.cutoff != g_fragCutoff) {
             float data[4] = {mode, s.cutoff, 0, 0};
             DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_uboMem) + kUboSize;
@@ -872,7 +889,7 @@ static TextureId makeRenderTexture(int w, int h, Filter f, Format format, bool d
     Tex& t = g_tex[id - 1];
     t = Tex();
     DkImageLayout layout;
-    layoutFor(&layout, w, h, format == Format::RGBA16F ? DkImageFormat_RGBA16_Float : DkImageFormat_RGBA8_Unorm, DkImageFlags_UsageRender);
+    layoutFor(&layout, w, h, format == Format::RGBA16F ? DkImageFormat_RGBA16_Float : format == Format::RGBA8_sRGB ? DkImageFormat_RGBA8_Unorm_sRGB : DkImageFormat_RGBA8_Unorm, DkImageFlags_UsageRender);
     if (!makeImage(&t.image, &t.mem, layout)) return 0;
     t.bytes = (uint32_t)dkImageLayoutGetSize(&layout);
     if (depthStencil) {
@@ -885,6 +902,7 @@ static TextureId makeRenderTexture(int w, int h, Filter f, Format format, bool d
     t.render = true;
     t.rgba8 = format == Format::RGBA8;
     t.half = format == Format::RGBA16F;
+    t.linear = format != Format::RGBA8;
     t.w = w;
     t.h = h;
     t.premultiplied = true;
@@ -901,6 +919,7 @@ static void submitPartial() {
 }
 
 bool isHalfTexture(TextureId t) { return t && t <= g_tex.size() && g_tex[t - 1].half; }
+bool isLinearTexture(TextureId t) { return t && t <= g_tex.size() && (g_tex[t - 1].half || g_tex[t - 1].linear); }
 
 // the raw texels of a rectangle (4 or 8 bytes each), valid until the next call; null = refused
 static const void* readRaw(TextureId id, int x, int y, int w, int h, bool& half) {
@@ -1010,11 +1029,7 @@ void destroyTexture(TextureId id) {
     if (g_inFrame) submitPartial();
     dkQueueWaitIdle(g_queue);
     Tex& t = g_tex[id - 1];
-    if (g_fog.depthOf == id && g_fog.depth) {
-        TextureId a = g_fog.depth;
-        g_fog.depth = g_fog.depthOf = 0;
-        g_tex[a - 1] = Tex();  // owns no memory
-    }
+    if (t.depthView) g_tex[t.depthView - 1] = Tex();  // owns no memory
     if (t.mem) dkMemBlockDestroy(t.mem);
     if (t.dsMem) dkMemBlockDestroy(t.dsMem);
     g_texBytes -= t.bytes;
@@ -1026,7 +1041,16 @@ int textureWidth(TextureId id) { return id && id <= g_tex.size() ? g_tex[id - 1]
 int textureHeight(TextureId id) { return id && id <= g_tex.size() ? g_tex[id - 1].h : 0; }
 size_t textureBytes() { return g_texBytes; }
 
+void setSwapInterval(int vblanks) {
+    static int current = 1;
+    if (vblanks < 1) vblanks = 1;
+    if (!g_swap || vblanks == current) return;
+    dkSwapchainSetSwapInterval(g_swap, (uint32_t)vblanks);
+    current = vblanks;
+}
+
 void beginFrame() {
+    dropUnusedHistories();
     g_ring = (int)(g_frame % kFrames);
     double t0 = platform::nowMs();
     if (g_fenceUsed[g_ring]) dkFenceWait(&g_fences[g_ring], -1);
@@ -1589,7 +1613,7 @@ void begin3D(const View3D& v) {
         L[13] = l.decay;
         L[14] = -1;
     }
-    // point / spot shadow tiles
+    // shadow tiles (point / spot lights, directional ones besides View3D::shadow)
     const bool local = v.localShadowMap && v.localShadowMap <= g_tex.size() && g_tex[v.localShadowMap - 1].used && g_tex[v.localShadowMap - 1].depth;
     const int tiles = local ? (v.localShadowTileCount < 0 ? 0 : v.localShadowTileCount > kMaxShadowTiles3D ? kMaxShadowTiles3D : v.localShadowTileCount) : 0;
     u.localShadowInfo[0] = local ? 1.0f / (float)g_tex[v.localShadowMap - 1].w : 0;
@@ -1605,8 +1629,8 @@ void begin3D(const View3D& v) {
     }
     for (int i = 0; i < n; i++) {
         const Light3D& l = v.lights[i];
-        const int faces = l.type == LightType::Point ? 6 : l.type == LightType::Spot ? 1 : 0;
-        if (faces && l.shadowTile >= 0 && l.shadowTile + faces <= tiles) u.lights[i][14] = (float)l.shadowTile;
+        const int faces = l.type == LightType::Point ? 6 : 1;
+        if (l.shadowTile >= 0 && l.shadowTile + faces <= tiles) u.lights[i][14] = (float)l.shadowTile;
     }
     // reflection probes (a draw naming a missing one falls back to the sky)
     g_probeCount = v.probeCount < 0 ? 0 : v.probeCount > kMaxProbes3D ? kMaxProbes3D : v.probeCount;
@@ -2224,11 +2248,9 @@ void postPass(TextureId target, int w, int h, TextureId src, TextureId second, P
     g_stats.drawCalls++;
 }
 
-// a texture view of the HDR image's depth (Z24S8 sampled as depth), shared by the fog and the passes (g_fog.depth)
+// a texture view of the HDR image's depth (Z24S8 sampled as depth), shared by the fog and the passes
 TextureId hdrDepthView(TextureId hdr, int w, int h) {
-    FogChain& F = g_fog;
-    if (F.depth && F.depthOf == hdr && g_tex[F.depth - 1].w == w && g_tex[F.depth - 1].h == h) return F.depth;
-    if (F.depth) g_tex[F.depth - 1] = Tex(), F.depth = F.depthOf = 0;  // the view of another image (owns no memory)
+    if (g_tex[hdr - 1].depthView) return g_tex[hdr - 1].depthView;
     if (!g_tex[hdr - 1].dsMem) return 0;
     TextureId a = allocId();
     if (!a) return 0;
@@ -2238,7 +2260,7 @@ TextureId hdrDepthView(TextureId hdr, int w, int h) {
     t.image = g_tex[hdr - 1].ds;
     t.w = w, t.h = h;
     t.filter = Filter::Nearest;
-    F.depth = a, F.depthOf = hdr;
+    g_tex[hdr - 1].depthView = a;
     markDescriptor(a);
     return a;
 }
@@ -2258,7 +2280,7 @@ void bindTransmittanceBlend() {
 
 // volumetric fog (postProcess): march (half resolution) -> temporal -> blended into the HDR image (depth-aware upsample)
 void volumetricFog(TextureId hdr, int srcW, int srcH, const View3D& v, const VolumetricFog3D& f, PostUbo& u) {
-    FogChain& F = g_fog;
+    FogChain& F = cam().fog;
     const int fw = (srcW + 1) / 2, fh = (srcH + 1) / 2;
     if (F.w != fw || F.h != fh || !F.march) {
         if (F.march) destroyTexture(F.march);
@@ -2269,9 +2291,8 @@ void volumetricFog(TextureId hdr, int srcW, int srcH, const View3D& v, const Vol
         F.w = fw, F.h = fh, F.valid = false;
     }
     if (!F.march || !F.hist[0] || !F.hist[1]) return;
-    const TextureId before = F.depth;
-    if (!hdrDepthView(hdr, srcW, srcH)) return;
-    if (F.depth != before) F.valid = false;
+    const TextureId depth = hdrDepthView(hdr, srcW, srcH);
+    if (!depth) return;
     float vp[16];
     mul4(v.projection, v.view, vp);
     if (!invert4(vp, u.invViewProj)) return;
@@ -2300,7 +2321,7 @@ void volumetricFog(TextureId hdr, int srcW, int srcH, const View3D& v, const Vol
     u.fogTexel[0] = 1.0f / (float)fw, u.fogTexel[1] = 1.0f / (float)fh, u.fogTexel[2] = (float)fw, u.fogTexel[3] = (float)fh;
     const bool ortho = v.projection[15] > 0.5f;
     u.zParams[0] = v.projection[10], u.zParams[1] = v.projection[14], u.zParams[2] = ortho ? 1.0f : 0.0f;
-    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 4, dkMakeTextureHandle(F.depth, samplerIndex(Filter::Nearest, Wrap::Clamp)));
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 4, dkMakeTextureHandle(depth, samplerIndex(Filter::Nearest, Wrap::Clamp)));
     dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 5, dkMakeTextureHandle(shadow ? sh.map : g_white, shadow ? kShadowSampler : 0));
     postPass(F.march, fw, fh, hdr, 0, u, 8);
     const TextureId prev = F.hist[F.read], next = F.hist[F.read ^ 1];
@@ -2327,7 +2348,7 @@ bool bindViewDepth(TextureId hdr, int srcW, int srcH, const View3D& v, PostUbo& 
 }
 
 void ensurePassImages(int w, int h, bool half) {
-    PassChain& P = g_passes;
+    PassChain& P = cam().passes;
     if (P.w != w || P.h != h) {
         for (TextureId* t : {&P.full[0], &P.full[1], &P.half[0], &P.half[1]})
             if (*t) destroyTexture(*t), *t = 0;
@@ -2342,7 +2363,7 @@ void ensurePassImages(int w, int h, bool half) {
 
 // screen space ambient occlusion (URP's SSAO feature): AO image, then multiplied into the HDR image (3 x 3 blur)
 void ambientOcclusion(TextureId hdr, int srcW, int srcH, const Ssao3D& s, PostUbo& u) {
-    PassChain& P = g_passes;
+    PassChain& P = cam().passes;
     const int aw = s.downsample ? (srcW / 2 > 0 ? srcW / 2 : 1) : srcW, ah = s.downsample ? (srcH / 2 > 0 ? srcH / 2 : 1) : srcH;
     if (P.ao && (P.aoW != aw || P.aoH != ah)) destroyTexture(P.ao), P.ao = 0;
     if (!P.ao) P.ao = makeRenderTexture(aw, ah, Filter::Linear, Format::RGBA8, false), P.aoW = aw, P.aoH = ah;
@@ -2360,7 +2381,7 @@ void ambientOcclusion(TextureId hdr, int srcW, int srcH, const Ssao3D& s, PostUb
 
 // depth of field (Gaussian / Bokeh like com.pia.urp's): half-resolution blur of `src`, composited into `dst`
 void depthOfField(TextureId src, TextureId dst, int w, int h, const DepthOfField3D& d, PostUbo& u) {
-    PassChain& P = g_passes;
+    PassChain& P = cam().passes;
     const int hw = w / 2 > 0 ? w / 2 : 1, hh = h / 2 > 0 ? h / 2 : 1;
     if (d.mode == 1) {
         u.dof[0] = d.gaussianStart, u.dof[1] = d.gaussianEnd, u.dof[2] = d.gaussianMaxRadius, u.dof[3] = 0;
@@ -2384,25 +2405,41 @@ void depthOfField(TextureId src, TextureId dst, int w, int h, const DepthOfField
     }
 }
 void ensureBloomChain(int w, int h) {
-    if (g_bloom.w == w && g_bloom.h == h && g_bloom.levels) return;
-    for (int i = 0; i < g_bloom.levels; i++) {
-        destroyTexture(g_bloom.down[i]);
-        if (g_bloom.up[i]) destroyTexture(g_bloom.up[i]);
+    BloomChain& B = cam().bloom;
+    if (B.w == w && B.h == h && B.levels) return;
+    for (int i = 0; i < B.levels; i++) {
+        destroyTexture(B.down[i]);
+        if (B.up[i]) destroyTexture(B.up[i]);
     }
-    g_bloom = BloomChain();
-    g_bloom.w = w;
-    g_bloom.h = h;
+    B = BloomChain();
+    B.w = w;
+    B.h = h;
     int lw = w / 2, lh = h / 2;
-    while (g_bloom.levels < 8 && lw >= 8 && lh >= 8) {
-        int i = g_bloom.levels++;
-        g_bloom.down[i] = makeRenderTexture(lw, lh, Filter::Linear, Format::RGBA16F, false);
-        g_bloom.up[i] = makeRenderTexture(lw, lh, Filter::Linear, Format::RGBA16F, false);
+    while (B.levels < 8 && lw >= 8 && lh >= 8) {
+        int i = B.levels++;
+        B.down[i] = makeRenderTexture(lw, lh, Filter::Linear, Format::RGBA16F, false);
+        B.up[i] = makeRenderTexture(lw, lh, Filter::Linear, Format::RGBA16F, false);
         lw /= 2;
         lh /= 2;
     }
 }
 
 }  // namespace
+
+void useHistory(uint32_t camera) {
+    g_cam = nullptr;
+    for (CameraImages* c : g_cameras)
+        if (c->camera == camera) g_cam = c;
+    if (!g_cam) {
+        g_cameras.push_back(g_cam = new CameraImages());
+        g_cam->camera = camera;
+    }
+    g_cam->lastFrame = g_frame;
+}
+
+void resetHistories() {
+    for (CameraImages* c : g_cameras) c->exposure.valid = c->fog.valid = c->passes.motionValid = c->image.ssrValid = c->image.taaValid = false;
+}
 
 void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, bool fxaa, const Exposure3D* ex, const View3D* view,
                  const VolumetricFog3D* fog, const PostPasses3D* passes) {
@@ -2473,14 +2510,14 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
     const bool dof = pp && (pp->depthOfField.mode == 1 || pp->depthOfField.mode == 2);
     const bool motion = pp && pp->motionBlur.intensity > 0;
     const bool panini = pp && pp->panini.distance > 0 && view->projection[15] < 0.5f;
-    if (!motion) g_passes.motionValid = false;
+    if (!motion) cam().passes.motionValid = false;
     if (pp && (pp->ssao.enabled || dof || motion) && !bindViewDepth(hdr, srcW, srcH, *view, u)) pp = nullptr;
     if (pp && pp->ssao.enabled) ambientOcclusion(hdr, srcW, srcH, pp->ssao, u);
     if (fog && fog->enabled && hasDepth) volumetricFog(hdr, srcW, srcH, *view, *fog, u);
     if (pp && (dof || motion || panini)) {
         if (fog && fog->enabled) bindViewDepth(hdr, srcW, srcH, *view, u);  // the fog left its own matrices
         ensurePassImages(srcW, srcH, dof);
-        PassChain& P = g_passes;
+        PassChain& P = cam().passes;
         int next = 0;
         auto out = [&]() { return P.full[next]; };
         if (dof && P.full[0] && P.half[0] && P.half[1]) {
@@ -2511,7 +2548,7 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
         }
     }
     if (ex && ex->enabled) {
-        ExposureChain& E = g_exposure;
+        ExposureChain& E = cam().exposure;
         static const int kSizes[4] = {64, 16, 4, 1};
         if (!E.lum[0]) {
             for (int i = 0; i < 4; i++) E.lum[i] = makeRenderTexture(kSizes[i], kSizes[i], Filter::Linear, Format::RGBA16F, false);
@@ -2546,8 +2583,8 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
 
     TextureId bloomTex = 0;
     if (bloom.intensity > 0) ensureBloomChain(srcW, srcH);
-    if (bloom.intensity > 0 && g_bloom.levels > 0) {
-        const BloomChain& B = g_bloom;
+    if (bloom.intensity > 0 && cam().bloom.levels > 0) {
+        const BloomChain& B = cam().bloom;
         auto size = [&](int i, int& w, int& hh) { w = g_tex[B.down[i] - 1].w, hh = g_tex[B.down[i] - 1].h; };
         int w, hh;
         size(0, w, hh);
@@ -2565,13 +2602,14 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
         bloomTex = lower;
         u.bloomTint[3] = 1;
     }
+    TextureId& fxaaRT = cam().fxaa;
     if (fxaa) {
-        if (g_fxaaRT && (g_tex[g_fxaaRT - 1].w != tw || g_tex[g_fxaaRT - 1].h != th)) destroyTexture(g_fxaaRT), g_fxaaRT = 0;
-        if (!g_fxaaRT) g_fxaaRT = makeRenderTexture(tw, th, Filter::Linear, Format::RGBA8, false);
+        if (fxaaRT && (g_tex[fxaaRT - 1].w != tw || g_tex[fxaaRT - 1].h != th)) destroyTexture(fxaaRT), fxaaRT = 0;
+        if (!fxaaRT) fxaaRT = makeRenderTexture(tw, th, Filter::Linear, Format::RGBA8, false);
     }
-    if (fxaa && g_fxaaRT) {
-        postPass(g_fxaaRT, tw, th, cur, bloomTex, u, 3);
-        postPass(target, tw, th, g_fxaaRT, 0, u, 4);
+    if (fxaa && fxaaRT) {
+        postPass(fxaaRT, tw, th, cur, bloomTex, u, 3);
+        postPass(target, tw, th, fxaaRT, 0, u, 4);
     } else {
         postPass(target, tw, th, cur, bloomTex, u, 3);
     }
@@ -2588,6 +2626,36 @@ void postProcess(TextureId hdr, const OutputTransform& o, const Bloom3D& bloom, 
 // ---------------------------------------------------------------- reflection probe maps, image passes
 
 namespace {
+
+void dropImages(TextureId* t, int n) {
+    for (int i = 0; i < n; i++)
+        if (t[i]) destroyTexture(t[i]), t[i] = 0;
+}
+
+CameraImages& cam() {
+    if (!g_cam) useHistory(0);
+    g_cam->lastFrame = g_frame;
+    return *g_cam;
+}
+
+// images of cameras that drew no pass for ~5 s (beginFrame)
+void dropUnusedHistories() {
+    for (size_t i = 0; i < g_cameras.size();) {
+        CameraImages* c = g_cameras[i];
+        if (g_frame - c->lastFrame < 300) {
+            i++;
+            continue;
+        }
+        dropImages(c->bloom.down, 8), dropImages(c->bloom.up, 8), dropImages(&c->fxaa, 1), dropImages(&c->upscaled, 1);
+        dropImages(c->exposure.lum, 4), dropImages(c->exposure.hist, 2);
+        dropImages(&c->fog.march, 1), dropImages(c->fog.hist, 2);
+        dropImages(c->passes.full, 2), dropImages(c->passes.half, 2), dropImages(&c->passes.ao, 1);
+        dropImages(&c->image.trace, 1), dropImages(c->image.ssr, 2), dropImages(c->image.taa, 2);
+        if (g_cam == c) g_cam = nullptr;
+        delete c;
+        g_cameras.erase(g_cameras.begin() + (long)i);
+    }
+}
 
 void bindPassShaders(const DkShader& fsh) {
     DkShader const* shaders[] = {&g_postVsh, &fsh};
@@ -2656,11 +2724,6 @@ void imagePass(TextureId target, int w, int h, TextureId src, TextureId second, 
     g_stats.drawCalls++;
     if (blend) bindBlend(Blend::None, 0xF);
 }
-void dropImages(TextureId* t, int n) {
-    for (int i = 0; i < n; i++)
-        if (t[i]) destroyTexture(t[i]), t[i] = 0;
-}
-
 }  // namespace
 
 void bakeGradingLut(TextureId target, int n, const GradingLut& g) {
@@ -2713,12 +2776,12 @@ void imagePasses(TextureId hdr, const View3D& view, const ImagePasses3D& p) {
     memcpy(u.invViewProj, post.invViewProj, sizeof u.invViewProj);
     memcpy(u.zParams, post.zParams, sizeof u.zParams);
     u.size[0] = 1.0f / (float)w, u.size[1] = 1.0f / (float)h, u.size[2] = (float)w, u.size[3] = (float)h;
-    ImageChain& C = g_image;
+    ImageChain& C = cam().image;
     if (C.w != w || C.h != h) {
         dropImages(&C.trace, 1), dropImages(C.ssr, 2), dropImages(C.taa, 2);
         C.w = w, C.h = h, C.ssrValid = C.taaValid = false;
     }
-    if (C.camera != p.camera || p.reset) C.camera = p.camera, C.ssrValid = C.taaValid = false;
+    if (p.reset) C.ssrValid = C.taaValid = false;
     if (!ssr) C.ssrValid = false;
     if (!taa) C.taaValid = false;
 
@@ -2800,6 +2863,36 @@ void imagePasses(TextureId hdr, const View3D& view, const ImagePasses3D& p) {
     }
     memcpy(C.prevViewProj, u.viewProj, sizeof C.prevViewProj);
     C.prevJitter[0] = taa ? jitter[0] : 0, C.prevJitter[1] = taa ? jitter[1] : 0;
+    endProbePasses();
+}
+
+void upscale(TextureId source, UpscaleFilter filter, float sharpness) {
+    if (!g_inFrame || g_inShadow || !source || source > g_tex.size() || !g_tex[source - 1].used) return;
+    const TextureId target = g_target;
+    const int tw = g_targetW, th = g_targetH, w = g_tex[source - 1].w, h = g_tex[source - 1].h;
+    const TextureId src = g_tex[source - 1].rgba8 ? source + kSrgbViews : source;  // filtered as linear colors
+    beginProbePasses();
+    bindPassShaders(g_imageFsh);
+    ImageUbo u;
+    memset(&u, 0, sizeof u);
+    u.size[0] = 1.0f / (float)w, u.size[1] = 1.0f / (float)h, u.size[2] = (float)w, u.size[3] = (float)h;
+    const float encode = target == 0 || g_tex[target - 1].rgba8 ? 1.0f : 0.0f;
+    TextureId& big = cam().upscaled;
+    if (filter == UpscaleFilter::FSR) {
+        if (big && (g_tex[big - 1].w != tw || g_tex[big - 1].h != th)) dropImages(&big, 1);
+        if (!big) big = makeRenderTexture(tw, th, Filter::Linear, Format::RGBA8_sRGB, false);
+    }
+    if (filter == UpscaleFilter::FSR && big) {
+        imagePass(big, tw, th, src, 0, u, 9, false);
+        u.size[0] = 1.0f / (float)tw, u.size[1] = 1.0f / (float)th, u.size[2] = (float)tw, u.size[3] = (float)th;
+        u.p[0][0] = powf(2, -(1 - (sharpness < 0 ? 0 : sharpness > 1 ? 1 : sharpness)) * 2.5f);
+        u.p[1][0] = encode;
+        imagePass(target, tw, th, big, 0, u, 6, false);
+    } else {
+        u.p[1][0] = encode;
+        imagePass(target, tw, th, src, 0, u, filter == UpscaleFilter::Point ? 8 : 7, false);
+    }
+    g_targetW = tw, g_targetH = th;
     endProbePasses();
 }
 

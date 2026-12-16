@@ -20,7 +20,8 @@ enum class Blend : uint8_t { Normal, Add, Multiply, Screen, None, Min, Max, Subt
 enum class Filter : uint8_t { Nearest, Linear };
 enum class Wrap : uint8_t { Clamp, Repeat, Mirror };
 enum class StencilMode : uint8_t { Off, Test, WriteIncr, WriteDecr };
-enum class Format : uint8_t { RGBA8, RGBA16F };  // render textures: RGBA16F = HDR (linear values above 1)
+// render textures: RGBA16F = HDR (linear values above 1), RGBA8_sRGB = linear colors clamped to 0..1 (stored as sRGB bytes)
+enum class Format : uint8_t { RGBA8, RGBA16F, RGBA8_sRGB };
 
 using TextureId = uint32_t;  // 0 = none (draws the white texture)
 
@@ -66,8 +67,10 @@ bool readTextureFloat(TextureId t, int x, int y, int w, int h, float* out);
 // the whole image of `from` (0 = the screen) into the render texture `to` (same size and format), inside a frame
 bool copyTexture(TextureId from, TextureId to);
 bool isHalfTexture(TextureId t);  // RGBA16F: linear colors
+bool isLinearTexture(TextureId t);  // RGBA16F or RGBA8_sRGB: samples read as linear colors
 
 // frame
+void setSwapInterval(int vblanks);  // each image is shown for this many vertical blanks (1 = 60 fps)
 void beginFrame();
 // target: 0 = the screen. `view` = world rectangle shown in the w x h viewport (x, y, w, h; y down)
 void beginTarget(TextureId target, int w, int h, const float view[4]);
