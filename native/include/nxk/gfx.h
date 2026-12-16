@@ -74,6 +74,11 @@ void setSwapInterval(int vblanks);  // each image is shown for this many vertica
 void beginFrame();
 // target: 0 = the screen. `view` = world rectangle shown in the w x h viewport (x, y, w, h; y down)
 void beginTarget(TextureId target, int w, int h, const float view[4]);
+// beginTarget with multisampling (samples 2 / 4 / 8): draws go to a shared multisampled color + depth image of the
+// target's format until resolveMultisample() averages it into the target (the whole image: clear it first, the target's
+// old content is lost) and begins the target again; its depth = the first sample's. false = the target was begun without
+bool beginMultisample(TextureId target, int w, int h, const float view[4], int samples);
+void resolveMultisample();
 void clear(float r, float g, float b, float a, bool stencil);
 void clearDepth();  // depth to 1, stencil to 0 (the color stays)
 void setScissor(const int* rect /* x, y, w, h in target pixels, null = off */);

@@ -47,6 +47,8 @@ extern const uint8_t nxk_shader_shadowa_fsh[];
 extern const uint32_t nxk_shader_shadowa_fsh_size;
 extern const uint8_t nxk_shader_shadowt_vsh[];
 extern const uint32_t nxk_shader_shadowt_vsh_size;
+extern const uint8_t nxk_shader_resolve_fsh[];
+extern const uint32_t nxk_shader_resolve_fsh_size;
 extern const uint8_t nxk_shader_shadowt_fsh[];
 extern const uint32_t nxk_shader_shadowt_fsh_size;
 extern const uint8_t nxk_shader_grass_vsh[];
@@ -139,7 +141,7 @@ SpriteShaderUse g_spriteUse;                 // what the current state's shader 
 uint32_t g_spriteSerial = 0;
 uint32_t g_curShader = 0;                   // State::shader of the next draws
 DkMemBlock g_spriteUbo = nullptr;            // their block (pushed per batch)
-DkShader g_meshiVsh, g_shadowiVsh, g_grassVsh, g_treeVsh, g_shadowaFsh, g_shadowtVsh, g_shadowtFsh;
+DkShader g_meshiVsh, g_shadowiVsh, g_grassVsh, g_treeVsh, g_shadowaFsh, g_shadowtVsh, g_shadowtFsh, g_resolveFsh;
 DkShader g_meshVsh, g_meshcVsh, g_meshFsh, g_skyVsh, g_skyFsh, g_shadowVsh, g_shadowFsh, g_postVsh, g_postFsh, g_imageFsh, g_lutFsh;
 DkMemBlock g_dynMem = nullptr;
 uint32_t g_slice = 0;
@@ -288,6 +290,18 @@ std::vector<CameraImages*> g_cameras;
 CameraImages* g_cam = nullptr;
 CameraImages& cam();
 void dropUnusedHistories();
+// beginMultisample: the multisampled images by size / format / samples, dropped once unused for a while
+struct MsImage {
+    TextureId color = 0, depth = 0;  // depth = an alias of color's ds
+    int w = 0, h = 0, samples = 0;
+    DkImageFormat format = DkImageFormat_None;
+    uint64_t lastFrame = 0;
+};
+std::vector<MsImage> g_msImages;
+void dropMsImages();
+int g_msActive = -1;        // the image being drawn into (index), -1 = none
+TextureId g_msTarget = 0;   // what it resolves to
+float g_msView[4];
 struct State3D {
     Blend blend = Blend::None;
     Cull cull = Cull::None;
@@ -636,6 +650,7 @@ bool init(const Config& c) {
     load(&g_shadowaFsh, nxk_shader_shadowa_fsh, nxk_shader_shadowa_fsh_size);
     load(&g_shadowtVsh, nxk_shader_shadowt_vsh, nxk_shader_shadowt_vsh_size);
     load(&g_shadowtFsh, nxk_shader_shadowt_fsh, nxk_shader_shadowt_fsh_size);
+    load(&g_resolveFsh, nxk_shader_resolve_fsh, nxk_shader_resolve_fsh_size);
     load(&g_shadowiVsh, nxk_shader_shadowi_vsh, nxk_shader_shadowi_vsh_size);
     load(&g_postFsh, nxk_shader_post_fsh, nxk_shader_post_fsh_size);
     load(&g_imageFsh, nxk_shader_image_fsh, nxk_shader_image_fsh_size);
@@ -1065,6 +1080,7 @@ void setSwapInterval(int vblanks) {
 
 void beginFrame() {
     dropUnusedHistories();
+    dropMsImages();
     g_ring = (int)(g_frame % kFrames);
     double t0 = platform::nowMs();
     if (g_fenceUsed[g_ring]) dkFenceWait(&g_fences[g_ring], -1);
@@ -1134,6 +1150,87 @@ void beginTarget(TextureId target, int w, int h, const float view[4]) {
     g_stencil = StencilMode::Off;
     bindStencil();
     g_boundValid = false;
+}
+
+static void bindMultisample(int samples) {
+    DkMultisampleState ms;
+    dkMultisampleStateDefaults(&ms);
+    ms.mode = ms.rasterizerMode = samples >= 8 ? DkMsMode_8x : samples >= 4 ? DkMsMode_4x : samples >= 2 ? DkMsMode_2x : DkMsMode_1x;
+    dkMultisampleStateSetLocations(&ms, nullptr, 0);
+    dkCmdBufBindMultisampleState(g_cmd, &ms);
+}
+
+bool beginMultisample(TextureId target, int w, int h, const float view[4], int samples) {
+    beginTarget(target, w, h, view);
+    samples = samples >= 8 ? 8 : samples >= 4 ? 4 : samples >= 2 ? 2 : 0;
+    if (!samples) return false;
+    const Tex* t = g_target ? &g_tex[g_target - 1] : nullptr;
+    if (t ? (t->w != w || t->h != h || !t->dsMem) : (w != g_cfg.width || h != g_cfg.height)) return false;
+    const DkImageFormat format = !t ? DkImageFormat_RGBA8_Unorm : t->half ? DkImageFormat_RGBA16_Float : t->linear ? DkImageFormat_RGBA8_Unorm_sRGB : DkImageFormat_RGBA8_Unorm;
+    int at = -1;
+    for (size_t i = 0; i < g_msImages.size(); i++) {
+        const MsImage& m = g_msImages[i];
+        if (m.w == w && m.h == h && m.samples == samples && m.format == format) at = (int)i;
+    }
+    if (at < 0) {
+        MsImage m;
+        m.w = w, m.h = h, m.samples = samples, m.format = format;
+        m.color = allocId();
+        if (!m.color) return false;
+        {
+            Tex& c = g_tex[m.color - 1];
+            c = Tex();
+            auto make = [&](DkImage* image, DkMemBlock* mem, DkImageFormat fmt) {
+                DkImageLayoutMaker mk;
+                dkImageLayoutMakerDefaults(&mk, g_dev);
+                mk.type = DkImageType_2DMS;
+                mk.flags = DkImageFlags_UsageRender | DkImageFlags_HwCompression;
+                mk.format = fmt;
+                mk.msMode = samples == 8 ? DkMsMode_8x : samples == 4 ? DkMsMode_4x : DkMsMode_2x;
+                mk.dimensions[0] = (uint32_t)w, mk.dimensions[1] = (uint32_t)h;
+                DkImageLayout layout;
+                dkImageLayoutInitialize(&layout, &mk);
+                c.bytes += (uint32_t)dkImageLayoutGetSize(&layout);
+                return makeImage(image, mem, layout);
+            };
+            c.used = true;
+            if (!make(&c.image, &c.mem, format) || !make(&c.ds, &c.dsMem, DkImageFormat_Z24S8)) {
+                if (c.mem) dkMemBlockDestroy(c.mem);
+                c = Tex();
+                return false;
+            }
+            c.w = w, c.h = h;
+            c.filter = Filter::Nearest;
+            g_texBytes += c.bytes;
+        }
+        m.depth = allocId();
+        if (!m.depth) {
+            destroyTexture(m.color);
+            return false;
+        }
+        Tex& d = g_tex[m.depth - 1];
+        d = Tex();
+        d.used = d.alias = d.depth = true;
+        d.image = g_tex[m.color - 1].ds;
+        d.w = w, d.h = h;
+        d.filter = Filter::Nearest;
+        g_tex[m.color - 1].depthView = m.depth;
+        markDescriptor(m.color);
+        markDescriptor(m.depth);
+        g_msImages.push_back(m);
+        at = (int)g_msImages.size() - 1;
+    }
+    g_msImages[(size_t)at].lastFrame = g_frame;
+    g_msActive = at;
+    g_msTarget = target;
+    memcpy(g_msView, view, sizeof g_msView);
+    DkImageView color, ds;
+    dkImageViewDefaults(&color, &g_tex[g_msImages[(size_t)at].color - 1].image);
+    dkImageViewDefaults(&ds, &g_tex[g_msImages[(size_t)at].color - 1].ds);
+    dkCmdBufBindRenderTarget(g_cmd, &color, &ds);
+    g_targetHasStencil = true;
+    bindMultisample(samples);
+    return true;
 }
 
 void clear(float r, float g, float b, float a, bool stencil) {
@@ -2783,6 +2880,47 @@ void endProbePasses() {
     g_boundValid = false;
     g_fragMode = g_fragCutoff = -1;
 }
+} // namespace
+
+void resolveMultisample() {
+    if (g_msActive < 0) return;
+    const MsImage m = g_msImages[(size_t)g_msActive];
+    g_msActive = -1;
+    beginProbePasses();
+    bindPassShaders(g_resolveFsh);
+    bindMultisample(1);
+    DkDepthStencilState dss;
+    dkDepthStencilStateDefaults(&dss);
+    dss.depthTestEnable = 1;
+    dss.depthWriteEnable = 1;
+    dss.depthCompareOp = DkCompareOp_Always;
+    dss.stencilTestEnable = 0;
+    dkCmdBufBindDepthStencilState(g_cmd, &dss);
+    bindPostTarget(g_msTarget, m.w, m.h);
+    const float u[4] = {(float)m.w, (float)m.h, (float)m.samples, 0};
+    dkCmdBufPushConstants(g_cmd, dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize + kDrawUboSize + kShadowUboSize, kPostUboSize, 0, sizeof u, u);
+    const uint32_t near = samplerIndex(Filter::Nearest, Wrap::Clamp);
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 0, dkMakeTextureHandle(m.color, near));
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 1, dkMakeTextureHandle(m.depth, near));
+    dkCmdBufDraw(g_cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+    g_stats.drawCalls++;
+    endProbePasses();
+    beginTarget(g_msTarget, m.w, m.h, g_msView);
+}
+
+namespace {
+
+void dropMsImages() {
+    for (size_t i = 0; i < g_msImages.size();) {
+        if (g_frame - g_msImages[i].lastFrame < 300) {
+            i++;
+            continue;
+        }
+        destroyTexture(g_msImages[i].color);  // (with its depth alias)
+        g_msImages.erase(g_msImages.begin() + (long)i);
+    }
+}
+
 // one pass into level k's rect of the probe map
 void probePass(TextureId probe, int level, TextureId src, PostUbo& u, float mode) {
     const int W = g_tex[probe - 1].w;
