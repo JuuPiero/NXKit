@@ -1,7 +1,8 @@
 // NXKit - networking (see nxk/net.h): libnx BSD sockets (TLS: the ssl service), WebSocket (RFC 6455) and an HTTP/1.1 client.
-// Also builds for the PS Vita (VitaSDK sockets; no TLS there): com.pia.vita of PiaEngine compiles this file.
+// Also builds for the PS Vita (VitaSDK sockets; TLS: nxk/tls.h): com.pia.vita of PiaEngine compiles this file.
 #include <nxk/net.h>
 #include <nxk/platform.h>
+#include <nxk/tls.h>
 #ifdef __vita__
 #include <psp2/kernel/rng.h>
 #include <psp2/net/net.h>
@@ -248,14 +249,19 @@ uint32_t localIp() {
 // ---------------------------------------------------------------- TCP
 
 #ifdef __vita__
-// no TLS: a wss:// / https:// connection fails as soon as the socket is up
+// TLS of a client socket: the platform side's library (nxk/tls.h)
 struct TcpSocket::Tls {
     std::string host;
+    tls::Session* session = nullptr;
     bool done = false;
+    ~Tls() { tls::close(session); }
 };
 int TcpSocket::pollTls() {
-    setError("TLS (wss:// / https://) is not available on this console");
-    return -1;
+    if (!tls_->session) tls_->session = tls::open(fd_, tls_->host.c_str());
+    const int r = tls_->session ? tls::handshake(tls_->session) : -1;
+    if (r < 0) setError(tls::lastError());
+    tls_->done = r > 0;
+    return r;
 }
 #else
 // TLS of a client socket (libnx ssl service). The service works on its own duplicate of the socket
@@ -449,7 +455,11 @@ int TcpSocket::send(const uint8_t* p, int n) {
     if (fd_ < 0) return -1;
     if (n <= 0 || connecting_) return 0;
 #ifdef __vita__
-    if (tls_) return -1;
+    if (tls_) {
+        const int r = tls_->done ? tls::write(tls_->session, p, n) : 0;
+        if (r < 0) setError(tls::lastError());
+        return r;
+    }
 #else
     if (tls_) {
         if (!tls_->done) return 0;
@@ -476,7 +486,11 @@ int TcpSocket::recv(uint8_t* p, int n) {
     if (fd_ < 0) return -1;
     if (connecting_) return 0;
 #ifdef __vita__
-    if (tls_) return -1;
+    if (tls_) {
+        const int r = tls_->done ? tls::read(tls_->session, p, n) : 0;
+        if (r < 0) setError(tls::lastError());
+        return r;
+    }
 #else
     if (tls_) {
         if (!tls_->done) return 0;
