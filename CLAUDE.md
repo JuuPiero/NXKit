@@ -2,6 +2,8 @@
 
 Nintendo Switch homebrew kit (libnx + deko3d) shared by TypeScript engines' Switch build targets
 (first user: PiaEngine `com.pia.switch`). README.md (Vietnamese) describes the layout.
+`native/src/net.cpp` also builds for the PS Vita (`__vita__` branches, PiaEngine `com.pia.vita`, which implements the other
+`nxk/*.h` headers itself): keep both branches when changing it, and a new member of an `nxk/*.h` header needs its Vita twin there.
 
 ## Rules
 - Engine-independent: no engine names (Pia, Undot...) in code or docs; engine choices are parameters.

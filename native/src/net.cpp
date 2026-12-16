@@ -1,7 +1,15 @@
 // NXKit - networking (see nxk/net.h): libnx BSD sockets (TLS: the ssl service), WebSocket (RFC 6455) and an HTTP/1.1 client.
+// Also builds for the PS Vita (VitaSDK sockets; no TLS there): com.pia.vita of PiaEngine compiles this file.
 #include <nxk/net.h>
 #include <nxk/platform.h>
+#ifdef __vita__
+#include <psp2/kernel/rng.h>
+#include <psp2/net/net.h>
+#include <psp2/net/netctl.h>
+#include <psp2/sysmodule.h>
+#else
 #include <switch.h>
+#endif
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -24,7 +32,11 @@ namespace net {
 namespace {
 std::string g_error;
 int g_init = 0;  // 0 = not tried, 1 = up, -1 = failed
+#ifdef __vita__
+void randomGet(void* out, size_t n) { sceKernelGetRandomNumber(out, (SceSize)n); }
+#else
 bool g_nifm = false;
+#endif
 
 void setError(const char* what, int err = 0) {
     char line[160];
@@ -166,8 +178,17 @@ std::string acceptKey(const std::string& key) {
 
 bool init() {
     if (g_init) return g_init > 0;
+#ifdef __vita__
+    sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
+    static char memory[512 * 1024];  // every socket buffer of the app
+    SceNetInitParam p = {memory, sizeof memory, 0};
+    const int r = sceNetShowNetstat() == 0 ? 0 : sceNetInit(&p);  // (0: already up)
+    if (r >= 0) sceNetCtlInit();
+    g_init = r >= 0 ? 1 : -1;
+#else
     Result r = socketInitializeDefault();
     g_init = R_SUCCEEDED(r) ? 1 : -1;
+#endif
     if (g_init < 0) {
         char line[64];
         snprintf(line, sizeof line, "socketInitialize failed (0x%x)", (unsigned)r);
@@ -210,15 +231,33 @@ std::string ipString(uint32_t ip) {
 }
 
 uint32_t localIp() {
+#ifdef __vita__
+    SceNetCtlInfo info{};
+    in_addr a{};
+    if (!init() || sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_IP_ADDRESS, &info) < 0 || inet_pton(AF_INET, info.ip_address, &a) != 1) return 0;
+    return ntohl(a.s_addr);
+#else
     if (!g_nifm) g_nifm = R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
     if (!g_nifm) return 0;
     u32 addr = 0;
     if (R_FAILED(nifmGetCurrentIpAddress(&addr))) return 0;
     return ntohl(addr);
+#endif
 }
 
 // ---------------------------------------------------------------- TCP
 
+#ifdef __vita__
+// no TLS: a wss:// / https:// connection fails as soon as the socket is up
+struct TcpSocket::Tls {
+    std::string host;
+    bool done = false;
+};
+int TcpSocket::pollTls() {
+    setError("TLS (wss:// / https://) is not available on this console");
+    return -1;
+}
+#else
 // TLS of a client socket (libnx ssl service). The service works on its own duplicate of the socket
 // (DoNotCloseSocket: fd_ stays ours); every call returns at once (SslIoMode_NonBlocking)
 struct TcpSocket::Tls {
@@ -297,6 +336,7 @@ int TcpSocket::pollTls() {
     tls_->done = true;
     return 1;
 }
+#endif
 
 TcpSocket& TcpSocket::operator=(TcpSocket&& o) noexcept {
     if (this != &o) {
@@ -350,14 +390,15 @@ int TcpSocket::pollConnect() {
     p.events = POLLOUT;
     p.revents = 0;
     int r = poll(&p, 1, 0);
-    if (r == 0) return 0;
     if (r < 0) {
         setError("poll failed", errno);
         return -1;
     }
     int err = 0;
     socklen_t len = sizeof err;
+    // (asked even while nothing is ready: poll() never reports a refused connection in Vita3K)
     getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &len);
+    if (r == 0 && !err) return 0;
     if (err || (p.revents & (POLLERR | POLLHUP))) {
         setError("connection refused", err ? err : ECONNREFUSED);
         return -1;
@@ -407,6 +448,9 @@ bool TcpSocket::accept(TcpSocket& out, uint32_t* fromIp) {
 int TcpSocket::send(const uint8_t* p, int n) {
     if (fd_ < 0) return -1;
     if (n <= 0 || connecting_) return 0;
+#ifdef __vita__
+    if (tls_) return -1;
+#else
     if (tls_) {
         if (!tls_->done) return 0;
         u32 sent = 0;
@@ -418,6 +462,7 @@ int TcpSocket::send(const uint8_t* p, int n) {
         }
         return (int)sent;
     }
+#endif
     ssize_t r = ::send(fd_, p, (size_t)n, 0);
     if (r < 0) {
         if (wouldBlock(errno)) return 0;
@@ -430,6 +475,9 @@ int TcpSocket::send(const uint8_t* p, int n) {
 int TcpSocket::recv(uint8_t* p, int n) {
     if (fd_ < 0) return -1;
     if (connecting_) return 0;
+#ifdef __vita__
+    if (tls_) return -1;
+#else
     if (tls_) {
         if (!tls_->done) return 0;
         u32 got = 0;
@@ -441,6 +489,7 @@ int TcpSocket::recv(uint8_t* p, int n) {
         }
         return got ? (int)got : -1;  // 0 = closed by the peer
     }
+#endif
     ssize_t r = ::recv(fd_, p, (size_t)n, 0);
     if (r == 0) return -1;  // orderly shutdown by the peer
     if (r < 0) {
