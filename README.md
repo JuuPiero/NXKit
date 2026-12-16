@@ -35,7 +35,7 @@ native/include/nxk/   header C++
                contact shadow, phản chiếu screen space (cộng dồn), fog thể tích, TAA + làm nét; chương trình mesh của app (createMeshShader: vertex + fragment
                của uam, ghép từ phần trên `void main` của mesh_vsh.glsl / mesh_fsh.glsl — có `shade` = ánh sáng của
                kit và `finish` = fog + output transform; block riêng binding 2, tối đa 8 texture từ binding 4,
-               Draw3D::shader / shaderData / shaderTextures); instancing (uploadInstances: ma trận + màu mỗi instance
+               Draw3D::shader / shaderData / shaderTextures; thêm vertex shader instancing nếu cần); instancing (uploadInstances: ma trận + màu mỗi instance
                vào ring của frame, một id dùng chung cho drawMeshInstanced và drawShadowCasterInstanced; createInstances /
                destroyInstances = bản tĩnh sống nhiều frame, cùng kiểu id); light probe (Draw3D::lightProbe = 27 hệ số SH
                bậc 2, thay ánh sáng môi trường khuếch tán); readTextureFloat (đọc ngược render target HDR); cỏ terrain
@@ -52,7 +52,10 @@ native/include/nxk/   header C++
                probeStoreCube / probeStorePanorama: nạp cubemap hoặc panorama có sẵn vào probe map, dùng được cho
                View3D::environmentMap (ánh sáng của trời); texture cube (createCubeTexture), half float, mipmap, 4x aniso;
                vẽ từng phần mesh (IndexRange: drawMeshRanges / drawShadowCasterRanges vẽ nhiều đoạn index với một lần
-               đặt vật liệu — static batching); ma trận lật gương (định thức âm) tự đảo mặt trước
+               đặt vật liệu — static batching);
+               cây ở xa (drawTrees / drawShadowTrees: billboard từ atlas nhiều hướng), bóng cắt theo alpha (setShadowCutout);
+               lịch sử SSR / TAA / fog / exposure riêng cho từng camera (useHistory), phóng ảnh nhỏ lên màn hình (upscale:
+               bilinear, point, kiểu FSR), MSAA 2x - 8x (beginMultisample / resolveMultisample, gfx.h); ma trận lật gương (định thức âm) tự đảo mặt trước
   input.h      nút / cần analog / cảm ứng, input kịch bản (addReplay), rung HD (vibrate: dải trầm / dải cao, giữ đến khi
                đổi; tay cầm nối sau cũng nhận), cảm biến chuyển động (enableMotion / motion: gia tốc theo g, tốc độ quay
                theo rad/s)

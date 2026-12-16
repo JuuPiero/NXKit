@@ -183,8 +183,12 @@ enum class Cull : uint8_t { Back, Front, None };
 // (Draw3D::shaderTextures, at most kMeshShaderTextures). Extra varyings start at location 4.
 using MeshShaderId = uint32_t;  // 0 = the built-in mesh program
 constexpr int kMeshShaderTextures = 8;
-// the shaders' bytes are copied; 0 when they aren't a vertex and a fragment shader
-MeshShaderId createMeshShader(const void* vsh, uint32_t vshSize, const void* fsh, uint32_t fshSize);
+// the shaders' bytes are copied; 0 when they aren't a vertex and a fragment shader. `instVsh` (optional) = the vertex
+// shader of drawMeshInstanced, with the same varyings: the attributes of meshi_vsh.glsl (locations 3 - 6 = the
+// instance's matrix columns, 7 = its color, 8 = the vertex color) + 9 = the mesh's second uv set; the fragment shader
+// must not read the Draw block's model / normal matrices then
+MeshShaderId createMeshShader(const void* vsh, uint32_t vshSize, const void* fsh, uint32_t fshSize, const void* instVsh = nullptr, uint32_t instVshSize = 0);
+bool meshShaderInstanced(MeshShaderId shader);  // created with an instanced vertex shader
 
 // stencil of a 3D draw (shaped masks): Write = no color, the `stencilBits` set where the draw lands (after the alpha
 // cutoff); Inside / Outside = drawn only where any / none of `stencilBits` is set. The stencil is cleared with the
@@ -511,8 +515,8 @@ void drawMeshRanges(MeshId mesh, const Draw3D& draw, const IndexRange* ranges, u
 // (model = the terrain's matrix; texture + alphaCutoff for the cutout). Lit without the back-face flip, specular
 // mostly removed (Pia's grass)
 void drawGrass(MeshId blade, const Draw3D& draw, GrassId grass, const Grass3D& params);
-// every instance of `instances` with `draw`'s material (Draw3D::model and app programs are not used: draw app programs
-// per instance with drawMesh); mirrored instances keep `draw.cull` (give them Cull::None)
+// every instance of `instances` with `draw`'s material (Draw3D::model is not used; app programs only when
+// meshShaderInstanced, the others draw built-in: draw them per instance with drawMesh); mirrored instances keep `draw.cull` (give them Cull::None)
 void drawMeshInstanced(MeshId mesh, const Draw3D& draw, InstancesId instances);
 // far trees: every instance of a createGrass buffer (root, width, height, angle, color) as a camera-facing quad of
 // `draw`.texture (the atlas) with a rounded crown's lighting; model = the terrain's matrix

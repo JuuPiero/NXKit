@@ -213,7 +213,8 @@ uint32_t g_streamStrides = ~0u;           // bindMeshStreams: the vertex buffer 
 // app mesh programs (createMeshShader): their block (binding 2 of both stages, pushed per draw)
 struct MeshShader {
     DkMemBlock mem = nullptr;
-    DkShader vsh, fsh;
+    DkShader vsh, fsh, ivsh;
+    bool instanced = false;  // ivsh: drawMeshInstanced
 };
 std::vector<MeshShader> g_meshShaders;  // index = id - 1
 constexpr uint32_t kMeshShaderData = 4096;
@@ -1524,10 +1525,10 @@ void bindTreeAttribs(bool color) {
 }
 
 void bindMeshShaders(int pipe, MeshShaderId program = 0) {
-    const MeshShader* app = !pipe && program && program <= g_meshShaders.size() ? &g_meshShaders[program - 1] : nullptr;
-    DkShader const* shaders[] = {app ? &app->vsh : pipe == 4 ? &g_treeVsh : pipe == 3 ? &g_grassVsh : pipe == 2 ? &g_meshiVsh : pipe ? &g_meshcVsh : &g_meshVsh, app ? &app->fsh : &g_meshFsh};
+    const MeshShader* app = (!pipe || pipe == 2) && program && program <= g_meshShaders.size() ? &g_meshShaders[program - 1] : nullptr;
+    DkShader const* shaders[] = {app ? (pipe ? &app->ivsh : &app->vsh) : pipe == 4 ? &g_treeVsh : pipe == 3 ? &g_grassVsh : pipe == 2 ? &g_meshiVsh : pipe ? &g_meshcVsh : &g_meshVsh, app ? &app->fsh : &g_meshFsh};
     dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
-    DkVtxAttribState attribs[9] = {};
+    DkVtxAttribState attribs[10] = {};
     if (pipe == 4) {
         bindTreeAttribs(true);
         return;
@@ -1553,7 +1554,8 @@ void bindMeshShaders(int pipe, MeshShaderId program = 0) {
             attribs[3 + k].bufferId = 1; attribs[3 + k].offset = 16 * k; attribs[3 + k].size = DkVtxAttribSize_4x32; attribs[3 + k].type = DkVtxAttribType_Float;
         }
         attribs[8].bufferId = 2; attribs[8].offset = 0; attribs[8].size = DkVtxAttribSize_4x32; attribs[8].type = DkVtxAttribType_Float;
-        dkCmdBufBindVtxAttribState(g_cmd, attribs, 9);
+        attribs[9].bufferId = 3; attribs[9].offset = 0; attribs[9].size = DkVtxAttribSize_2x32; attribs[9].type = DkVtxAttribType_Float;
+        dkCmdBufBindVtxAttribState(g_cmd, attribs, app ? 10 : 9);
         g_streamStrides = ~0u;
         return;
     }
@@ -1577,7 +1579,7 @@ void bindMeshShaders(int pipe, MeshShaderId program = 0) {
     dkCmdBufBindVtxBufferState(g_cmd, &vbs, 1);
 }
 
-// a mesh's vertices (buffer 0), uv1 (1; instanced draws: `instances`) and colors (2). A missing stream = one constant
+// a mesh's vertices (buffer 0), uv1 (1; instanced draws: 3, `instances` in 1) and colors (2). A missing stream = one constant
 // element read by every vertex (stride 0): uv 0, white
 void bindMeshStreams(const Mesh& m, bool colors, DkGpuAddr instances = 0, uint32_t instanceBytes = 0) {
     const DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem), none = dkMemBlockGetGpuAddr(g_ubo3dMem) + kConstVertexAt;
@@ -1585,13 +1587,14 @@ void bindMeshStreams(const Mesh& m, bool colors, DkGpuAddr instances = 0, uint32
     const uint32_t strides = (m.uv1Offset ? 1u : 0u) | (colors ? 2u : 0u) | (instances ? 4u : 0u);
     if (strides != g_streamStrides) {
         g_streamStrides = strides;
-        DkVtxBufferState vbs[3] = {{(uint32_t)sizeof(Vertex3D), 0}, {instances ? kInstanceBytes : m.uv1Offset ? 8u : 0u, instances ? 1u : 0u}, {colors ? 16u : 0u, 0}};
-        dkCmdBufBindVtxBufferState(g_cmd, vbs, 3);
+        const uint32_t uv1 = m.uv1Offset ? 8u : 0u;
+        DkVtxBufferState vbs[4] = {{(uint32_t)sizeof(Vertex3D), 0}, {instances ? kInstanceBytes : uv1, instances ? 1u : 0u}, {colors ? 16u : 0u, 0}, {uv1, 0}};
+        dkCmdBufBindVtxBufferState(g_cmd, vbs, instances ? 4 : 3);
     }
     dkCmdBufBindVtxBuffer(g_cmd, 0, base + (m.dynamic ? (DkGpuAddr)g_ring * m.vertexBytes : 0), m.vertexBytes);
     if (instances) dkCmdBufBindVtxBuffer(g_cmd, 1, instances, instanceBytes);
-    else if (m.uv1Offset) dkCmdBufBindVtxBuffer(g_cmd, 1, base + m.uv1Offset, m.vertexCount * 8);
-    else dkCmdBufBindVtxBuffer(g_cmd, 1, none + 16, 16);
+    if (m.uv1Offset) dkCmdBufBindVtxBuffer(g_cmd, instances ? 3 : 1, base + m.uv1Offset, m.vertexCount * 8);
+    else dkCmdBufBindVtxBuffer(g_cmd, instances ? 3 : 1, none + 16, 16);
     if (colors) dkCmdBufBindVtxBuffer(g_cmd, 2, base + m.colorOffset + (m.dynamic ? (DkGpuAddr)g_ring * m.colorBytes : 0), m.colorBytes);
     else dkCmdBufBindVtxBuffer(g_cmd, 2, none, 16);
 }
@@ -1881,7 +1884,7 @@ static void prepareDraw(const Draw3D& d, int pipe) {
     u.maps2[1] = d.occlusionChannel ? 1.0f : 0.0f;
     u.maps2[2] = d.occlusionMap ? 1.0f : 0.0f;
     u.maps2[3] = 0;
-    if (!pipe) u.aux1[0] = g_drawUv1 ? 1.0f : 0.0f;
+    if (!pipe || pipe == 2) u.aux1[0] = g_drawUv1 ? 1.0f : 0.0f;
     if (!pipe && d.lightMap) {
         u.maps2[3] = 1;
         memcpy(u.aux0, d.lightMapTransform, sizeof u.aux0);
@@ -1949,7 +1952,7 @@ static void prepareDraw(const Draw3D& d, int pipe) {
         s.tex = d.texture;
         s.texRepeat = repeat;
     }
-    const MeshShaderId program = !pipe && d.shader && d.shader <= g_meshShaders.size() ? d.shader : 0;
+    const MeshShaderId program = d.shader && d.shader <= g_meshShaders.size() && (!pipe || (pipe == 2 && g_meshShaders[d.shader - 1].instanced)) ? d.shader : 0;
     // the built-in program's material maps: slots 4..7 (the app programs' slots; they bind their own per draw)
     if (!program && (d.normalMap || d.metallicMap || d.occlusionMap || d.emissionMap)) {
         if (d.normalMap) bindTex3D(4, d.normalMap, repeat);
@@ -1983,15 +1986,17 @@ static void prepareDraw(const Draw3D& d, int pipe) {
     }
 }
 
-MeshShaderId createMeshShader(const void* vsh, uint32_t vshSize, const void* fsh, uint32_t fshSize) {
+MeshShaderId createMeshShader(const void* vsh, uint32_t vshSize, const void* fsh, uint32_t fshSize, const void* instVsh, uint32_t instVshSize) {
     if (!g_dev || !vsh || !fsh || vshSize < 64 || fshSize < 64) return 0;
+    if (!instVsh || instVshSize < 64) instVshSize = 0;
     MeshShader sh;
-    const uint32_t fshAt = alignUp(vshSize, DK_SHADER_CODE_ALIGNMENT);
-    sh.mem = makeBlock(alignUp(fshAt + fshSize + DK_SHADER_CODE_UNUSABLE_SIZE, DK_MEMBLOCK_ALIGNMENT), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
+    const uint32_t fshAt = alignUp(vshSize, DK_SHADER_CODE_ALIGNMENT), ivshAt = alignUp(fshAt + fshSize, DK_SHADER_CODE_ALIGNMENT);
+    sh.mem = makeBlock(alignUp(ivshAt + instVshSize + DK_SHADER_CODE_UNUSABLE_SIZE, DK_MEMBLOCK_ALIGNMENT), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
     if (!sh.mem) return 0;
     uint8_t* cpu = (uint8_t*)dkMemBlockGetCpuAddr(sh.mem);
     memcpy(cpu, vsh, vshSize);
     memcpy(cpu + fshAt, fsh, fshSize);
+    if (instVshSize) memcpy(cpu + ivshAt, instVsh, instVshSize);
     DkShaderMaker m;
     dkShaderMakerDefaults(&m, sh.mem, 0);
     dkShaderInitialize(&sh.vsh, &m);
@@ -2001,9 +2006,16 @@ MeshShaderId createMeshShader(const void* vsh, uint32_t vshSize, const void* fsh
         dkMemBlockDestroy(sh.mem);
         return 0;
     }
+    if (instVshSize) {
+        dkShaderMakerDefaults(&m, sh.mem, ivshAt);
+        dkShaderInitialize(&sh.ivsh, &m);
+        sh.instanced = dkShaderIsValid(&sh.ivsh) && dkShaderGetStage(&sh.ivsh) == DkStage_Vertex;
+    }
     g_meshShaders.push_back(sh);
     return (MeshShaderId)g_meshShaders.size();
 }
+
+bool meshShaderInstanced(MeshShaderId id) { return id && id <= g_meshShaders.size() && g_meshShaders[id - 1].instanced; }
 
 void drawMesh(MeshId id, const Draw3D& d) {
     const IndexRange all = {0, ~0u};
@@ -2101,10 +2113,10 @@ void drawMeshInstanced(MeshId id, const Draw3D& d, InstancesId instances) {
     const Mesh& m = g_meshes[id - 1];
     Draw3D di = d;
     for (int i = 0; i < 16; i++) di.model[i] = i % 5 == 0 ? 1.0f : 0.0f;  // the normal matrix of prepareDraw: unused
-    di.shader = 0;
+    g_drawUv1 = m.uv1Offset != 0;
     prepareDraw(di, 2);
     DkGpuAddr base = dkMemBlockGetGpuAddr(m.mem);
-    bindMeshStreams(m, d.vertexColors, instanceAddr(instances, *r), r->count * kInstanceBytes);
+    bindMeshStreams(m, d.vertexColors || meshShaderInstanced(d.shader), instanceAddr(instances, *r), r->count * kInstanceBytes);
     dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, base + m.indexOffset);
     dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, m.indexCount, r->count, 0, 0, 0);
     g_stats.drawCalls++;

@@ -47,6 +47,14 @@ Nintendo Switch homebrew kit (libnx + deko3d) shared by TypeScript engines' Swit
   loops) fails to build its pipeline (eden_log.txt "Instruction IMAD (reg) is not implemented") and draws nothing —
   every pass of that program (post_fsh: the whole composite) goes black. Use float arithmetic in kit shaders. Also
   `textureSize` of the mesh_fsh probe samplers (bindings 14 / 15) returned 0 there: sizes come through the UBO.
+- Eden never finished compiling a vertex shader with an early `return` in main after gl_Position was written (shadowt_vsh):
+  use if / else.
+- `createMeshShader(..., instVsh)`: an app program may carry a vertex shader for `drawMeshInstanced` (attributes of meshi_vsh:
+  3 - 6 matrix columns, 7 instance color, 8 vertex color, 9 uv1); its fragment stage must not read the Draw block's
+  matrices (they belong to no instance). Without one `drawMeshInstanced` draws the built-in program: ask `meshShaderInstanced`.
+- `setShadowCutout` stays on for the following casters of the pass: reset it (cutoff 0) before solid ones.
+- `beginMultisample` draws into a shared multisampled image: the target's old content is lost, so clear first; everything
+  that reads the target (or its depth) comes after `resolveMultisample`.
 - Mirrored transforms (determinant < 0) set `frontFace = CW` (State3D::mirrored), never a swapped cull side: gl_FrontFacing
   (normal flip of two-sided materials) must stay right.
 - tools/native.ts is bundled by engines: pass `kitRoot` to `buildNro` / `nxkitPaths` (import.meta.url is then the
@@ -62,9 +70,10 @@ Nintendo Switch homebrew kit (libnx + deko3d) shared by TypeScript engines' Swit
   Only mesh_fsh declares the Frame tail after `lights` (shadow matrix / params) and Draw's `extra`: the other
   shaders stop before them (a shorter block over the same buffer). Shadow pass / postProcess state is undone
   through `bind2D()` too (postProcess also rebinds the caller's target, remembered by beginTarget in `g_target`).
-  `imagePasses` (image_fsh.glsl, mode in `zParams.w`) ping-pongs through copies of the HDR image owned by `g_image`
-  (one SSR and one TAA history: one camera) and leaves the result in the caller's image; call it after the camera's
-  draws and before `postProcess`. With TAA the caller jitters `View3D::projection` itself.
+  `imagePasses` (image_fsh.glsl, mode in `zParams.w`) ping-pongs through copies of the HDR image
+  and leaves the result in the caller's image; call it after the camera's draws and before `postProcess`. The images and
+  histories of both (SSR, TAA, fog, exposure, motion blur) are kept per camera: call `useHistory(camera)` before a camera's
+  passes, `resetHistories()` on a scene change; a new temporal pass keeps its state in `CameraImages`, never in a global. With TAA the caller jitters `View3D::projection` itself.
   `bakeGradingLut` (lut_fsh.glsl) draws URP's grading chain into an N² x N strip for `OutputTransform::lut`: bake only
   when the values change. deko3d picks 2-GOB blocks for images of 6 - 8 rows but sizes and samples them as 1 GOB (heap
   overflow + scrambled texels): `layoutFor` / `createCubeTexture` force `DkTileSize_OneGob` for images of <= 8 rows — do
