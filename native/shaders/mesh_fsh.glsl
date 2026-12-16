@@ -396,6 +396,7 @@ layout (binding = 6) uniform sampler2D occlusionMap;
 layout (binding = 7) uniform sampler2D emissionMap;
 layout (binding = 13) uniform sampler2D lightMapTex;  // Draw3D::lightMap (RGBM: rgb² x a x 16 = irradiance / pi)
 layout (location = 4) in vec2 vUv1;
+layout (location = 5) in vec2 vTree;  // tree billboards (extra.y = 2): blend of the views, fade
 
 // tangent-space normal -> world, frame from screen derivatives (three.js getTangentFrame; face = -1 on back faces). uvs
 // run top-down (v 0 = the first texture row), so the bitangent points down the image and a normal map's green up
@@ -415,6 +416,10 @@ void main() {
     vec4 base = color * vColor;
     if (surface.w > 0.5) {
         vec4 t = texture(baseMap, vUv);
+        if (extra.y > 1.5) {
+            if (vTree.y < 1.0 && vTree.y <= fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))))) discard;
+            t = mix(t, texture(baseMap, vUv1), vTree.x);
+        }
         base *= vec4(toLinear(t.rgb), t.a);
     }
     if (surface.z > 0.0 && base.a < surface.z) discard;

@@ -41,6 +41,14 @@ extern const uint8_t nxk_shader_shadow_fsh[];
 extern const uint32_t nxk_shader_shadow_fsh_size;
 extern const uint8_t nxk_shader_meshi_vsh[];
 extern const uint32_t nxk_shader_meshi_vsh_size;
+extern const uint8_t nxk_shader_tree_vsh[];
+extern const uint32_t nxk_shader_tree_vsh_size;
+extern const uint8_t nxk_shader_shadowa_fsh[];
+extern const uint32_t nxk_shader_shadowa_fsh_size;
+extern const uint8_t nxk_shader_shadowt_vsh[];
+extern const uint32_t nxk_shader_shadowt_vsh_size;
+extern const uint8_t nxk_shader_shadowt_fsh[];
+extern const uint32_t nxk_shader_shadowt_fsh_size;
 extern const uint8_t nxk_shader_grass_vsh[];
 extern const uint32_t nxk_shader_grass_vsh_size;
 extern const uint8_t nxk_shader_shadowi_vsh[];
@@ -131,7 +139,7 @@ SpriteShaderUse g_spriteUse;                 // what the current state's shader 
 uint32_t g_spriteSerial = 0;
 uint32_t g_curShader = 0;                   // State::shader of the next draws
 DkMemBlock g_spriteUbo = nullptr;            // their block (pushed per batch)
-DkShader g_meshiVsh, g_shadowiVsh, g_grassVsh;
+DkShader g_meshiVsh, g_shadowiVsh, g_grassVsh, g_treeVsh, g_shadowaFsh, g_shadowtVsh, g_shadowtFsh;
 DkShader g_meshVsh, g_meshcVsh, g_meshFsh, g_skyVsh, g_skyFsh, g_shadowVsh, g_shadowFsh, g_postVsh, g_postFsh, g_imageFsh, g_lutFsh;
 DkMemBlock g_dynMem = nullptr;
 uint32_t g_slice = 0;
@@ -187,13 +195,14 @@ struct GrassBuf {
 };
 std::vector<GrassBuf> g_grass;  // index = id - 1
 std::vector<DkMemBlock> g_grassRetired[kFrames];  // destroyGrass: freed once the frame that may read them has finished
+const Trees3D* g_treeParams = nullptr;  // drawTrees: pipe 4
 const Grass3D* g_grassParams = nullptr;  // drawGrass: read by prepareDraw (pipe 3)
 // reflection probe maps of the current view (begin3D: View3D::probes), bound per draw by prepareDraw
 TextureId g_probeMaps[kMaxProbes3D] = {};
 int g_probeCount = 0;
 constexpr uint32_t kFrameUboSize = 4096;  // mesh_fsh.glsl Frame (3888 bytes)
 constexpr uint32_t kDrawUboSize = 512;    // Draw (416 bytes; uniform buffers are 256-byte aligned)
-constexpr uint32_t kShadowUboSize = 256;  // shadow_vsh.glsl Shadow (128 bytes)
+constexpr uint32_t kShadowUboSize = 256;  // shadowt_vsh.glsl Shadow (224 bytes)
 constexpr uint32_t kPostUboSize = 1024;   // post_fsh.glsl Post (1008 bytes)
 DkMemBlock g_ubo3dMem = nullptr;          // Frame, Draw, Shadow, Post, the constant vertex streams
 constexpr uint32_t kConstVertexAt = kFrameUboSize + kDrawUboSize + kShadowUboSize + kPostUboSize;  // white, uv 0 (bindMeshStreams)
@@ -209,7 +218,8 @@ constexpr uint32_t kMeshShaderData = 4096;
 DkMemBlock g_meshShaderUbo = nullptr;
 bool g_in3D = false, g_inShadow = false;
 Cull g_shadowCull = Cull::None;
-bool g_shadowInstanced = false;  // shadow pass: shadowi_vsh + its attributes bound (else shadow_vsh)
+int g_shadowShaders = -1;  // shadow pass: bit 0 instanced, bit 1 cutout, 4 = tree billboards
+bool g_shadowCut = false;  // setShadowCutout
 bool g_shadowClamp = true;       // shadow pass: depth clamp (directional maps)
 // uploadInstances: a ring of kFrames slices (allocated at the first upload), this frame's runs
 constexpr uint32_t kInstanceBytes = 80;  // 16 floats of matrix + 4 of color
@@ -622,6 +632,10 @@ bool init(const Config& c) {
     load(&g_postVsh, nxk_shader_post_vsh, nxk_shader_post_vsh_size);
     load(&g_meshiVsh, nxk_shader_meshi_vsh, nxk_shader_meshi_vsh_size);
     load(&g_grassVsh, nxk_shader_grass_vsh, nxk_shader_grass_vsh_size);
+    load(&g_treeVsh, nxk_shader_tree_vsh, nxk_shader_tree_vsh_size);
+    load(&g_shadowaFsh, nxk_shader_shadowa_fsh, nxk_shader_shadowa_fsh_size);
+    load(&g_shadowtVsh, nxk_shader_shadowt_vsh, nxk_shader_shadowt_vsh_size);
+    load(&g_shadowtFsh, nxk_shader_shadowt_fsh, nxk_shader_shadowt_fsh_size);
     load(&g_shadowiVsh, nxk_shader_shadowi_vsh, nxk_shader_shadowi_vsh_size);
     load(&g_postFsh, nxk_shader_post_fsh, nxk_shader_post_fsh_size);
     load(&g_imageFsh, nxk_shader_image_fsh, nxk_shader_image_fsh_size);
@@ -1401,11 +1415,26 @@ void bindTex3D(uint32_t slot, TextureId id, bool repeat = false) {
     dkCmdBufBindTexture(g_cmd, DkStage_Fragment, slot, dkMakeTextureHandle(id, samplerOf(t, repeat)));
 }
 
+// tree billboards: instance attributes only (root; width, height, angle; tint), the corners come from gl_VertexID
+void bindTreeAttribs(bool color) {
+    DkVtxAttribState a[3] = {};
+    a[0].offset = 0; a[0].size = DkVtxAttribSize_3x32; a[0].type = DkVtxAttribType_Float;
+    a[1].offset = 12; a[1].size = DkVtxAttribSize_4x32; a[1].type = DkVtxAttribType_Float;
+    a[2].offset = 40; a[2].size = DkVtxAttribSize_4x8; a[2].type = DkVtxAttribType_Unorm;
+    dkCmdBufBindVtxAttribState(g_cmd, a, color ? 3 : 2);
+    DkVtxBufferState vbs = {(uint32_t)sizeof(GrassInstance3D), 1};
+    dkCmdBufBindVtxBufferState(g_cmd, &vbs, 1);
+}
+
 void bindMeshShaders(int pipe, MeshShaderId program = 0) {
     const MeshShader* app = !pipe && program && program <= g_meshShaders.size() ? &g_meshShaders[program - 1] : nullptr;
-    DkShader const* shaders[] = {app ? &app->vsh : pipe == 3 ? &g_grassVsh : pipe == 2 ? &g_meshiVsh : pipe ? &g_meshcVsh : &g_meshVsh, app ? &app->fsh : &g_meshFsh};
+    DkShader const* shaders[] = {app ? &app->vsh : pipe == 4 ? &g_treeVsh : pipe == 3 ? &g_grassVsh : pipe == 2 ? &g_meshiVsh : pipe ? &g_meshcVsh : &g_meshVsh, app ? &app->fsh : &g_meshFsh};
     dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
     DkVtxAttribState attribs[9] = {};
+    if (pipe == 4) {
+        bindTreeAttribs(true);
+        return;
+    }
     if (pipe == 3) {
         attribs[0].bufferId = 0; attribs[0].offset = 0; attribs[0].size = DkVtxAttribSize_3x32; attribs[0].type = DkVtxAttribType_Float;
         attribs[1].bufferId = 0; attribs[1].offset = 12; attribs[1].size = DkVtxAttribSize_3x32; attribs[1].type = DkVtxAttribType_Float;
@@ -1739,6 +1768,14 @@ static void prepareDraw(const Draw3D& d, int pipe) {
         u.aux0[0] = g.windSpeed, u.aux0[1] = g.windStrength, u.aux0[2] = g.windAmount, u.aux0[3] = g.distance > 1 ? g.distance : 1;
         set3(u.aux1, g.windTint, g.time);
     }
+    if (pipe == 4 && g_treeParams) {
+        const Trees3D& t = *g_treeParams;
+        u.extra[1] = 2;
+        u.extra[2] = 0.75f;  // leaf cards scatter their highlights: a quarter of the specular
+        set3(u.uvTransform, t.camera, 0);
+        u.aux0[0] = t.radius, u.aux0[1] = t.bottom, u.aux0[2] = t.top, u.aux0[3] = (float)t.views;
+        u.aux1[0] = t.start, u.aux1[1] = t.fade, u.aux1[2] = t.distance;
+    }
     u.maps[0] = d.normalScale;
     u.maps[1] = d.normalMap ? 1.0f : 0.0f;
     u.maps[2] = d.metallicMap ? (d.metallicLayout ? 2.0f : 1.0f) : 0.0f;
@@ -2026,6 +2063,23 @@ void drawGrass(MeshId blade, const Draw3D& d, GrassId grass, const Grass3D& para
     g_stats.indices += m.indexCount * gb.count;
 }
 
+static GrassBuf* treeBuf(GrassId id) { return id && id <= g_grass.size() && g_grass[id - 1].mem ? &g_grass[id - 1] : nullptr; }
+
+void drawTrees(const Draw3D& d, GrassId trees, const Trees3D& params) {
+    const GrassBuf* b = treeBuf(trees);
+    if (!g_in3D || !b) return;
+    Draw3D di = d;
+    di.shader = 0;
+    di.cull = Cull::None;
+    g_treeParams = &params;
+    prepareDraw(di, 4);
+    g_treeParams = nullptr;
+    dkCmdBufBindVtxBuffer(g_cmd, 0, dkMemBlockGetGpuAddr(b->mem), b->count * (uint32_t)sizeof(GrassInstance3D));
+    dkCmdBufDraw(g_cmd, DkPrimitive_TriangleStrip, 4, b->count, 0, 0);
+    g_stats.drawCalls++;
+    g_stats.vertices += 4 * b->count;
+}
+
 void drawColored(const VertexColor3D* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount, const Draw3D& d) {
     if (!g_in3D || !vertices || !indices || !vertexCount || !indexCount) return;
     // the 2D stream's space (its batch is empty during a 3D pass): whole Vertex slots, 4-byte aligned
@@ -2109,13 +2163,6 @@ void beginShadowPass(TextureId map, const float viewProjection[16], const Shadow
         DkScissor sc = {(uint32_t)pass.viewport[0], (uint32_t)pass.viewport[1], (uint32_t)pass.viewport[2], (uint32_t)pass.viewport[3]};
         dkCmdBufSetScissors(g_cmd, 0, &sc, 1);
     }
-    DkShader const* shaders[] = {&g_shadowVsh, &g_shadowFsh};
-    dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
-    DkVtxAttribState attrib = {};
-    attrib.bufferId = 0; attrib.offset = 0; attrib.size = DkVtxAttribSize_3x32; attrib.type = DkVtxAttribType_Float;
-    dkCmdBufBindVtxAttribState(g_cmd, &attrib, 1);
-    DkVtxBufferState vbs = {sizeof(Vertex3D), 0};
-    dkCmdBufBindVtxBufferState(g_cmd, &vbs, 1);
     DkDepthStencilState dss;
     dkDepthStencilStateDefaults(&dss);
     dss.depthTestEnable = 1;
@@ -2126,27 +2173,46 @@ void beginShadowPass(TextureId map, const float viewProjection[16], const Shadow
     dkCmdBufSetDepthBias(g_cmd, pass.constantBias, 0.0f, pass.slopeBias);
     DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize + kDrawUboSize;
     dkCmdBufPushConstants(g_cmd, ubo, kShadowUboSize, 0, 64, viewProjection);
+    static const float kUv[4] = {1, 1, 0, 0};
+    dkCmdBufPushConstants(g_cmd, ubo, kShadowUboSize, 128, 16, kUv);
     dkCmdBufBindUniformBuffer(g_cmd, DkStage_Vertex, 0, ubo, kShadowUboSize);
+    dkCmdBufBindUniformBuffer(g_cmd, DkStage_Fragment, 0, ubo, kShadowUboSize);
     g_inShadow = true;
-    g_shadowInstanced = false;
+    g_shadowShaders = -1;  // bound by the first caster
+    g_shadowCut = false;
     g_shadowClamp = pass.depthClamp;
     g_shadowCull = (Cull)0xFF;  // rasterizer state bound by the first caster
 }
 
-// shadow_vsh (one position attribute) or shadowi_vsh (+ the instance matrix)
+// shadow_vsh / shadowi_vsh (+ the instance matrix) with shadow_fsh / shadowa_fsh (cutout)
 static void bindShadowShaders(bool instanced) {
-    if (g_shadowInstanced == instanced) return;
-    g_shadowInstanced = instanced;
-    DkShader const* shaders[] = {instanced ? &g_shadowiVsh : &g_shadowVsh, &g_shadowFsh};
+    const int key = (instanced ? 1 : 0) | (g_shadowCut ? 2 : 0);
+    if (g_shadowShaders == key) return;
+    const bool layout = g_shadowShaders < 0 || g_shadowShaders > 3 || (g_shadowShaders & 1) != (key & 1);
+    g_shadowShaders = key;
+    DkShader const* shaders[] = {instanced ? &g_shadowiVsh : &g_shadowVsh, g_shadowCut ? &g_shadowaFsh : &g_shadowFsh};
     dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
-    DkVtxAttribState attribs[5] = {};
+    if (!layout) return;
+    DkVtxAttribState attribs[6] = {};
     attribs[0].bufferId = 0; attribs[0].offset = 0; attribs[0].size = DkVtxAttribSize_3x32; attribs[0].type = DkVtxAttribType_Float;
+    attribs[1].bufferId = 0; attribs[1].offset = 24; attribs[1].size = DkVtxAttribSize_2x32; attribs[1].type = DkVtxAttribType_Float;
     for (int k = 0; k < 4; k++) {
-        attribs[1 + k].bufferId = 1; attribs[1 + k].offset = 16 * k; attribs[1 + k].size = DkVtxAttribSize_4x32; attribs[1 + k].type = DkVtxAttribType_Float;
+        attribs[2 + k].bufferId = 1; attribs[2 + k].offset = 16 * k; attribs[2 + k].size = DkVtxAttribSize_4x32; attribs[2 + k].type = DkVtxAttribType_Float;
     }
-    dkCmdBufBindVtxAttribState(g_cmd, attribs, instanced ? 5 : 1);
+    dkCmdBufBindVtxAttribState(g_cmd, attribs, instanced ? 6 : 2);
     DkVtxBufferState vbs[2] = {{(uint32_t)sizeof(Vertex3D), 0}, {kInstanceBytes, 1}};
     dkCmdBufBindVtxBufferState(g_cmd, vbs, instanced ? 2 : 1);
+}
+
+static DkGpuAddr shadowUbo() { return dkMemBlockGetGpuAddr(g_ubo3dMem) + kFrameUboSize + kDrawUboSize; }
+
+void setShadowCutout(TextureId texture, float cutoff, const float uvTransform[4], float alpha) {
+    if (!g_inShadow) return;
+    g_shadowCut = texture && cutoff > 0;
+    if (!g_shadowCut) return;
+    const float u[8] = {uvTransform[0], uvTransform[1], uvTransform[2], uvTransform[3], cutoff, alpha, 0, 0};
+    dkCmdBufPushConstants(g_cmd, shadowUbo(), kShadowUboSize, 128, sizeof u, u);
+    bindTex3D(0, texture, uvTransform[0] != 1 || uvTransform[1] != 1 || uvTransform[2] != 0 || uvTransform[3] != 0);
 }
 
 static void bindShadowCull(Cull cull) {
@@ -2172,6 +2238,35 @@ void drawShadowCasterInstanced(MeshId id, uint32_t instances, Cull cull) {
     dkCmdBufBindVtxBuffer(g_cmd, 1, instanceAddr(instances, *r), r->count * kInstanceBytes);
     dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, base + m.indexOffset);
     dkCmdBufDrawIndexed(g_cmd, DkPrimitive_Triangles, m.indexCount, r->count, 0, 0, 0);
+    g_stats.drawCalls++;
+}
+
+void drawShadowTrees(TextureId atlas, float cutoff, const float model[16], GrassId trees, const Trees3D& t, const float light[4]) {
+    const GrassBuf* b = treeBuf(trees);
+    if (!g_inShadow || !b || !atlas) return;
+    if (g_shadowShaders != 4) {
+        g_shadowShaders = 4;
+        DkShader const* shaders[] = {&g_shadowtVsh, &g_shadowtFsh};
+        dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
+        bindTreeAttribs(false);
+    }
+    bindShadowCull(Cull::None);
+    // the light in the terrain's space (rows of the inverse: the axes over their squared lengths)
+    const float* M = model;
+    float l[4] = {light[0], light[1], light[2], light[3]};
+    if (light[3] < 0.5f)
+        for (int k = 0; k < 3; k++) l[k] -= M[12 + k];
+    float u[20] = {cutoff, 1, 0, 0, t.radius, t.bottom, t.top, (float)t.views, t.start, t.fade, t.distance, 0, t.camera[0], t.camera[1], t.camera[2], 0, 0, 0, 0, light[3]};
+    for (int k = 0; k < 3; k++) {
+        const float* a = M + k * 4;
+        const float n = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+        u[16 + k] = n > 0 ? (a[0] * l[0] + a[1] * l[1] + a[2] * l[2]) / n : 0;
+    }
+    dkCmdBufPushConstants(g_cmd, shadowUbo(), kShadowUboSize, 64, 64, model);
+    dkCmdBufPushConstants(g_cmd, shadowUbo(), kShadowUboSize, 144, sizeof u, u);
+    bindTex3D(0, atlas);
+    dkCmdBufBindVtxBuffer(g_cmd, 0, dkMemBlockGetGpuAddr(b->mem), b->count * (uint32_t)sizeof(GrassInstance3D));
+    dkCmdBufDraw(g_cmd, DkPrimitive_TriangleStrip, 4, b->count, 0, 0);
     g_stats.drawCalls++;
 }
 

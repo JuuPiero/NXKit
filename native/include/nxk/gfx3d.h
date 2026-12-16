@@ -265,6 +265,8 @@ struct IndexRange {
 void drawShadowCasterRanges(MeshId mesh, const float model[16], const IndexRange* ranges, uint32_t rangeCount, Cull cull = Cull::Back);
 // every instance of an uploadInstances id (instancing below)
 void drawShadowCasterInstanced(MeshId mesh, uint32_t instances, Cull cull = Cull::Back);
+// the following casters of this pass are cut out where texture alpha x color alpha < cutoff (cutoff <= 0: solid again)
+void setShadowCutout(TextureId texture, float cutoff, const float uvTransform[4], float alpha = 1);
 void endShadowPass();
 
 // ---- HDR + bloom: render a camera into an RGBA16F render texture with View3D::hdr, then postProcess() it into
@@ -491,6 +493,16 @@ GrassId createGrass(const GrassInstance3D* instances, uint32_t count);  // 0 = n
 void destroyGrass(GrassId grass);
 uint32_t grassCount(GrassId grass);
 
+// drawTrees settings: an atlas of `views` side views around the vertical axis (view k = seen from azimuth k / views of a turn:
+// (sin, 0, cos)), one tree `radius` to the left / right of its root and bottom..top high; trees are quads from `start`
+// (dithered in over `fade`) to `distance`, measured from `camera`
+struct Trees3D {
+    float radius = 1, bottom = 0, top = 1;
+    int views = 8;
+    float start = 50, fade = 5, distance = 2000;
+    float camera[3] = {0, 0, 0};
+};
+
 void begin3D(const View3D& view);
 void drawMesh(MeshId mesh, const Draw3D& draw);
 // only these index ranges of the mesh: one state setup, one draw per range (give neighbours merged)
@@ -502,6 +514,11 @@ void drawGrass(MeshId blade, const Draw3D& draw, GrassId grass, const Grass3D& p
 // every instance of `instances` with `draw`'s material (Draw3D::model and app programs are not used: draw app programs
 // per instance with drawMesh); mirrored instances keep `draw.cull` (give them Cull::None)
 void drawMeshInstanced(MeshId mesh, const Draw3D& draw, InstancesId instances);
+// far trees: every instance of a createGrass buffer (root, width, height, angle, color) as a camera-facing quad of
+// `draw`.texture (the atlas) with a rounded crown's lighting; model = the terrain's matrix
+void drawTrees(const Draw3D& draw, GrassId trees, const Trees3D& params);
+// their shadows (inside a shadow pass): quads facing the light (towards it, w = 1; or its position, w = 0; world space)
+void drawShadowTrees(TextureId atlas, float cutoff, const float model[16], GrassId trees, const Trees3D& params, const float light[4]);
 // triangles copied into this frame's stream (between begin3D and end3D; dropped when the stream is full). Shaded like
 // drawMesh; lit draws have no normals: use unlit
 void drawColored(const VertexColor3D* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount, const Draw3D& draw);
